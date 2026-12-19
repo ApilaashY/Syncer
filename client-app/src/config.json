@@ -1,0 +1,9 @@
+{
+  "tmp-store": "./",
+  "saves": [
+    {
+      "file_id": "fun-game",
+      "store_url": "./client"
+    }
+  ]
+}

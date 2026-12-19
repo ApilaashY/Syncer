@@ -1,22 +1,15 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufReader, BufWriter, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
-use std::process::Command;
+use std::io::Write;
 use std::time::Duration;
 
-mod filedata;
+use syncer_client::connection;
 
 const CONFIG_PATHS: [&str; 2] = ["/mnt/SDCARD/App/Syncer/syncer.conf", "./syncer.conf"];
-const DEFAULT_PORT: u16 = 7878;
-const DEFAULT_SYNCFILE: &str = "./client/data.test";
-const CHUNK_SIZE: usize = 4096;
-const IO_TIMEOUT: Duration = Duration::from_secs(15);
 
 // ---------- Config ----------
 
 struct Config {
     target: String,
-    syncfile: String,
     tailscale: String,
 }
 
@@ -28,7 +21,6 @@ fn load_config() -> Result<Config, String> {
         .ok_or_else(|| format!("No config found: {}", CONFIG_PATHS.join(" or ")))?;
 
     let mut target = None;
-    let mut syncfile = DEFAULT_SYNCFILE.to_string();
     let mut tailscale = "tailscale".to_string();
     for line in text.lines() {
         let line = line.trim();
@@ -39,14 +31,13 @@ fn load_config() -> Result<Config, String> {
             let v = v.trim().trim_matches('"').to_string();
             match k.trim().to_ascii_uppercase().as_str() {
                 "TARGET" => target = Some(v),
-                "SYNCFILE" => syncfile = v,
                 "TAILSCALE" => tailscale = v,
                 _ => {}
             }
         }
     }
     let target = target.filter(|t| !t.is_empty()).ok_or("TARGET missing in config")?;
-    Ok(Config { target, syncfile, tailscale })
+    Ok(Config { target, tailscale })
 }
 
 // ---------- Minimal framebuffer UI ----------
@@ -126,91 +117,6 @@ impl Ui {
     }
 }
 
-// ---------- Tailscale ----------
-
-fn tailscale(bin: &str, arg: &str) -> Result<(), String> {
-    let out = Command::new(bin)
-        .arg(arg)
-        .output()
-        .map_err(|e| format!("cannot run {bin}: {e}"))?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
-    }
-}
-
-// ---------- Transfer ----------
-
-fn connect(target: &str) -> Result<TcpStream, String> {
-    let target = if target.contains(':') { target.to_string() } else { format!("{target}:{DEFAULT_PORT}") };
-    let addr = target
-        .to_socket_addrs()
-        .map_err(|e| format!("bad TARGET: {e}"))?
-        .next()
-        .ok_or("TARGET did not resolve")?;
-    let stream = TcpStream::connect_timeout(&addr, IO_TIMEOUT).map_err(|e| e.to_string())?;
-    stream.set_read_timeout(Some(IO_TIMEOUT)).ok();
-    stream.set_write_timeout(Some(IO_TIMEOUT)).ok();
-    Ok(stream)
-}
-
-/// Returns a status message describing what happened.
-fn sync(stream: &mut TcpStream, syncfile: &str) -> std::io::Result<String> {
-    let meta = filedata::get_file_metadata(syncfile)?;
-    stream.write_all(filedata::serialize(&meta).map_err(std::io::Error::other)?.as_bytes())?;
-
-    let mut resp = [0u8; 1];
-    // The server closes the connection without replying when files already match.
-    if stream.read(&mut resp)? == 0 {
-        return Ok("Already up to date".into());
-    }
-
-    match resp[0] {
-        0 => {
-            let mut b = [0u8; 8];
-            stream.read_exact(&mut b)?;
-            let num_chunks = u64::from_be_bytes(b);
-            stream.read_exact(&mut b)?;
-            let size = u64::from_be_bytes(b);
-
-            if let Some(dir) = std::path::Path::new(syncfile).parent() {
-                fs::create_dir_all(dir)?;
-            }
-            let mut writer = BufWriter::new(File::create(syncfile)?);
-            let mut remaining = size;
-            let mut buf = vec![0u8; CHUNK_SIZE];
-            for _ in 0..num_chunks {
-                let n = remaining.min(CHUNK_SIZE as u64) as usize;
-                stream.read_exact(&mut buf[..n])?;
-                writer.write_all(&buf[..n])?;
-                remaining -= n as u64;
-            }
-            writer.flush()?;
-            Ok(format!("Downloaded {size} bytes"))
-        }
-        1 => {
-            // Same framing as the server's send: chunk count, size, raw data.
-            let file = File::open(syncfile)?;
-            let size = file.metadata()?.len();
-            stream.write_all(&size.div_ceil(CHUNK_SIZE as u64).to_be_bytes())?;
-            stream.write_all(&size.to_be_bytes())?;
-            let mut reader = BufReader::new(file);
-            let mut buf = vec![0u8; CHUNK_SIZE];
-            loop {
-                let n = reader.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                stream.write_all(&buf[..n])?;
-            }
-            stream.flush()?;
-            Ok(format!("Uploaded {size} bytes"))
-        }
-        other => Ok(format!("Unknown server response: {other}")),
-    }
-}
-
 fn main() {
     let mut ui = Ui::new();
     ui.log("Loading config...");
@@ -225,15 +131,15 @@ fn main() {
     ui.log(&format!("Target: {}", cfg.target));
 
     ui.log("Starting Tailscale...");
-    let result = match tailscale(&cfg.tailscale, "up") {
+    let result = match connection::tailscale(&cfg.tailscale, "up") {
         Err(e) => Err(format!("Tailscale up failed: {e}")),
         Ok(()) => {
             ui.log("Connecting...");
-            connect(&cfg.target)
+            connection::connect(&cfg.target)
                 .map_err(|e| format!("Connect failed: {e}"))
                 .and_then(|mut s| {
                     ui.log("Syncing...");
-                    sync(&mut s, &cfg.syncfile).map_err(|e| format!("Transfer failed: {e}"))
+                    connection::sync(&mut s).map_err(|e| format!("Transfer failed: {e}"))
                 })
         }
     };
@@ -243,7 +149,7 @@ fn main() {
     }
 
     ui.log("Stopping Tailscale...");
-    if let Err(e) = tailscale(&cfg.tailscale, "down") {
+    if let Err(e) = connection::tailscale(&cfg.tailscale, "down") {
         ui.log(&format!("Tailscale down failed: {e}"));
     }
     ui.log("Done.");

@@ -1,142 +1,21 @@
-mod filedata;
+mod network;
 
-use std::fs::{self, File};
-use std::io::{BufRead, BufReader, BufWriter, Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
-use std::process::Command;
 use serde::{Deserialize, Serialize};
-use tauri::Manager;
-use std::time::{Duration, Instant};
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use tauri::{Manager, State};
 
-const PORT: u16 = 7878;
-const CHUNK_SIZE: usize = 4096;
-const WAIT_FOR_CLIENT: Duration = Duration::from_secs(120);
-const IO_TIMEOUT: Duration = Duration::from_secs(15);
+static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
-fn syncfile() -> String {
-    // Default is relative to src-tauri/ (the cwd under `tauri dev`).
-    std::env::var("SYNCER_FILE").unwrap_or_else(|_| "../../server/data.test".into())
-}
-
-fn tailscale(arg: &str) -> Result<(), String> {
-    let bin = std::env::var("TAILSCALE").unwrap_or_else(|_| "tailscale".into());
-    let out = Command::new(&bin)
-        .arg(arg)
-        .output()
-        .map_err(|e| format!("cannot run {bin}: {e}"))?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
-    }
-}
-
-fn accept_one() -> Result<TcpStream, String> {
-    let listener = TcpListener::bind(("0.0.0.0", PORT)).map_err(|e| format!("bind failed: {e}"))?;
-    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
-    let start = Instant::now();
-    loop {
-        match listener.accept() {
-            Ok((stream, _)) => {
-                stream.set_nonblocking(false).map_err(|e| e.to_string())?;
-                stream.set_read_timeout(Some(IO_TIMEOUT)).ok();
-                stream.set_write_timeout(Some(IO_TIMEOUT)).ok();
-                return Ok(stream);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                if start.elapsed() > WAIT_FOR_CLIENT {
-                    return Err("Timed out waiting for client".into());
-                }
-                std::thread::sleep(Duration::from_millis(200));
-            }
-            Err(e) => return Err(e.to_string()),
-        }
-    }
-}
-
-fn send_file(stream: &mut TcpStream, path: &str) -> std::io::Result<String> {
-    stream.write_all(&[0])?;
-    let file = File::open(path)?;
-    let size = file.metadata()?.len();
-    stream.write_all(&size.div_ceil(CHUNK_SIZE as u64).to_be_bytes())?;
-    stream.write_all(&size.to_be_bytes())?;
-    let mut reader = BufReader::new(file);
-    let mut buf = vec![0u8; CHUNK_SIZE];
-    loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        stream.write_all(&buf[..n])?;
-    }
-    stream.flush()?;
-    Ok(format!("Sent {size} bytes to client"))
-}
-
-fn receive_file(stream: &mut TcpStream, path: &str) -> std::io::Result<String> {
-    stream.write_all(&[1])?;
-    let mut b = [0u8; 8];
-    stream.read_exact(&mut b)?;
-    let num_chunks = u64::from_be_bytes(b);
-    stream.read_exact(&mut b)?;
-    let size = u64::from_be_bytes(b);
-
-    if let Some(dir) = std::path::Path::new(path).parent() {
-        fs::create_dir_all(dir)?;
-    }
-    let mut writer = BufWriter::new(File::create(path)?);
-    let mut remaining = size;
-    let mut buf = vec![0u8; CHUNK_SIZE];
-    for _ in 0..num_chunks {
-        let n = remaining.min(CHUNK_SIZE as u64) as usize;
-        stream.read_exact(&mut buf[..n])?;
-        writer.write_all(&buf[..n])?;
-        remaining -= n as u64;
-    }
-    writer.flush()?;
-    Ok(format!("Received {size} bytes from client"))
-}
-
-fn handle_client(mut stream: TcpStream, path: &str) -> std::io::Result<String> {
-    let mut line = String::new();
-    BufReader::new(&stream).read_line(&mut line)?;
-    let theirs = filedata::deserialize(&line).map_err(std::io::Error::other)?;
-    let ours = filedata::get_file_metadata(path)?;
-
-    if ours.hash == theirs.hash {
-        // Closing without a reply tells the client nothing needs to move.
-        return Ok("Already up to date".into());
-    }
-    let server_sends = if ours.hash == "0" {
-        false
-    } else if theirs.hash == "0" {
-        true
-    } else {
-        ours.modified_time >= theirs.modified_time
-    };
-    if server_sends {
-        send_file(&mut stream, path)
-    } else {
-        receive_file(&mut stream, path)
-    }
-}
-
-fn run_sync() -> Result<String, String> {
-    tailscale("up").map_err(|e| format!("Tailscale up failed: {e}"))?;
-    let result = accept_one().and_then(|s| handle_client(s, &syncfile()).map_err(|e| format!("Transfer failed: {e}")));
-    let down = tailscale("down");
-    match (result, down) {
-        (Ok(msg), Ok(())) => Ok(msg),
-        (Ok(msg), Err(e)) => Ok(format!("{msg} (Tailscale down failed: {e})")),
-        (Err(e), _) => Err(e),
-    }
-}
-
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 struct Game {
     name: String,
+    #[serde(default)]
+    file_id: String,
     data_path: String,
 }
 
@@ -146,32 +25,328 @@ fn games_file(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     Ok(dir.join("games.json"))
 }
 
-#[tauri::command]
-fn load_games(app: tauri::AppHandle) -> Result<Vec<Game>, String> {
-    match fs::read_to_string(games_file(&app)?) {
-        Ok(text) => serde_json::from_str(&text).map_err(|e| e.to_string()),
+fn read_games(path: &Path) -> Result<Vec<Game>, String> {
+    match fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str(&text).map_err(|e| format!("Invalid game list: {e}")),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(e) => Err(e.to_string()),
+        Err(e) => Err(format!("Could not read games: {e}")),
+    }
+}
+
+fn validate_games(games: &[Game]) -> Result<(), String> {
+    let mut ids = HashSet::new();
+    for game in games {
+        if game.name.trim().is_empty() || game.data_path.trim().is_empty() {
+            return Err("Game names and paths cannot be empty".into());
+        }
+        if !game.file_id.is_empty() {
+            if game.file_id.trim() != game.file_id || !ids.insert(&game.file_id) {
+                return Err(
+                    "File IDs must be unique and cannot have surrounding whitespace".into(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_games(path: &Path, games: &[Game]) -> Result<(), String> {
+    validate_games(games)?;
+    let json = serde_json::to_vec_pretty(games).map_err(|e| e.to_string())?;
+    let parent = path.parent().ok_or("Game list has no parent directory")?;
+    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let (temporary, mut file) = loop {
+        let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let temporary = parent.join(format!(".games-{}-{id}.tmp", std::process::id()));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+        {
+            Ok(file) => break (temporary, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("Could not save games: {error}")),
+        }
+    };
+    let result = (|| {
+        file.write_all(&json)?;
+        file.flush()?;
+        drop(file);
+        fs::rename(&temporary, path)
+    })();
+    if let Err(error) = result {
+        if let Err(cleanup) = fs::remove_file(&temporary) {
+            eprintln!(
+                "Could not remove temporary game list {}: {cleanup}",
+                temporary.display()
+            );
+        }
+        return Err(format!("Could not save games: {error}"));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn load_games(
+    app: tauri::AppHandle,
+    state: State<'_, network::ServerState>,
+) -> Result<Vec<Game>, String> {
+    let _guard = state.games_lock.lock().map_err(|e| e.to_string())?;
+    read_games(&games_file(&app)?)
+}
+
+#[tauri::command]
+fn add_game(
+    app: tauri::AppHandle,
+    state: State<'_, network::ServerState>,
+    game: Game,
+) -> Result<Game, String> {
+    if game.file_id.is_empty() {
+        return Err("File ID cannot be empty".into());
+    }
+    let _guard = state.games_lock.lock().map_err(|e| e.to_string())?;
+    let path = games_file(&app)?;
+    let mut games = read_games(&path)?;
+    games.push(game.clone());
+    write_games(&path, &games)?;
+    Ok(game)
+}
+
+#[tauri::command]
+fn set_game_file_id(
+    app: tauri::AppHandle,
+    state: State<'_, network::ServerState>,
+    index: usize,
+    name: String,
+    data_path: String,
+    file_id: String,
+) -> Result<Game, String> {
+    if file_id.is_empty() {
+        return Err("File ID cannot be empty".into());
+    }
+    let _guard = state.games_lock.lock().map_err(|e| e.to_string())?;
+    let path = games_file(&app)?;
+    let mut games = read_games(&path)?;
+    let game = games.get_mut(index).ok_or("Game no longer exists")?;
+    if game.name != name || game.data_path != data_path {
+        return Err("Game list changed; reload before assigning the file ID".into());
+    }
+    if !game.file_id.is_empty() && game.file_id != file_id {
+        return Err("Game already has a file ID; reload the game list".into());
+    }
+    game.file_id = file_id;
+    let updated = game.clone();
+    write_games(&path, &games)?;
+    Ok(updated)
+}
+
+#[tauri::command]
+fn tailscale_status(
+    state: State<'_, network::ServerState>,
+) -> Result<network::TailscaleStatus, String> {
+    network::status(&state)
+}
+
+#[tauri::command]
+async fn start_tailscale(state: State<'_, network::ServerState>) -> Result<(), String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || network::start_tailscale(&state))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn client_connection_status(state: State<'_, network::ServerState>) -> Result<bool, String> {
+    network::connected(&state)
+}
+
+fn prepare_plan(
+    plan: &[(String, bool)],
+    supplied: &[Game],
+    saved: &[Game],
+) -> Result<Vec<(bool, PathBuf)>, String> {
+    validate_games(saved)?;
+    let mut selected = HashMap::new();
+    for game in supplied {
+        if game.file_id.is_empty() || selected.insert(game.file_id.as_str(), game).is_some() {
+            return Err("Selected file IDs must be nonempty and unique".into());
+        }
+    }
+    if selected.len() != plan.len() {
+        return Err("Game plan does not match the selected games".into());
+    }
+    let mut seen = HashSet::new();
+    let mut paths = Vec::with_capacity(plan.len());
+    for (id, client_sends) in plan {
+        if !seen.insert(id) {
+            return Err(format!("Duplicate file ID in game plan: {id}"));
+        }
+        let submitted = selected
+            .get(id.as_str())
+            .ok_or_else(|| format!("Missing selected game: {id}"))?;
+        let game = saved
+            .iter()
+            .find(|game| game.file_id == *id)
+            .ok_or_else(|| format!("Unknown file ID: {id}"))?;
+        if *submitted != game {
+            return Err(format!("Game {id} changed; reload the game list"));
+        }
+        let path = PathBuf::from(&game.data_path);
+        if !client_sends {
+            let metadata = fs::symlink_metadata(&path)
+                .map_err(|e| format!("Cannot send {}: {e}", path.display()))?;
+            if !metadata.file_type().is_file() && !metadata.file_type().is_dir() {
+                return Err(format!(
+                    "Cannot send {}: not a regular file or directory",
+                    path.display()
+                ));
+            }
+        }
+        paths.push((*client_sends, path));
+    }
+    Ok(paths)
+}
+
+struct ActiveTransfer {
+    app: tauri::AppHandle,
+    state: network::ServerState,
+}
+
+impl Drop for ActiveTransfer {
+    fn drop(&mut self) {
+        network::finish_connection(&self.app, &self.state);
     }
 }
 
 #[tauri::command]
-fn save_games(app: tauri::AppHandle, games: Vec<Game>) -> Result<(), String> {
-    let json = serde_json::to_string_pretty(&games).map_err(|e| e.to_string())?;
-    fs::write(games_file(&app)?, json).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn connect_and_sync() -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(run_sync)
-        .await
+async fn submit_game_plan(
+    app: tauri::AppHandle,
+    state: State<'_, network::ServerState>,
+    game_plan: Vec<(String, bool)>,
+    games: Vec<Game>,
+) -> Result<String, String> {
+    let state = state.inner().clone();
+    let saved = {
+        let _guard = state.games_lock.lock().map_err(|e| e.to_string())?;
+        read_games(&games_file(&app)?)?
+    };
+    let paths = prepare_plan(&game_plan, &games, &saved)?;
+    let encoded_plan = network::encode_plan(&game_plan)?;
+    let temp_store = app
+        .path()
+        .app_cache_dir()
         .map_err(|e| e.to_string())?
+        .join("transfers");
+    let mut stream = network::take_connection(&state)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _active = ActiveTransfer { app, state };
+        network::transfer(&mut stream, &encoded_plan, &paths, &temp_store)?;
+        Ok(format!("Synced {} item(s)", game_plan.len()))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![connect_and_sync, load_games, save_games])
+        .plugin(tauri_plugin_dialog::init())
+        .manage(network::ServerState::default())
+        .setup(|app| {
+            network::start_monitor(
+                app.handle().clone(),
+                app.state::<network::ServerState>().inner().clone(),
+            );
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            load_games,
+            add_game,
+            set_game_file_id,
+            tailscale_status,
+            start_tailscale,
+            client_connection_status,
+            submit_game_plan
+        ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("syncer-games-{}-{id}", std::process::id()));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn preserves_legacy_games_and_rejects_duplicate_ids() {
+        let dir = TestDir::new();
+        let path = dir.0.join("games.json");
+        fs::write(&path, r#"[{"name":"Old","dataPath":"/old"}]"#).unwrap();
+        let mut games = read_games(&path).unwrap();
+        assert_eq!(games[0].file_id, "");
+        games[0].file_id = "old-id".into();
+        games.push(Game {
+            name: "New".into(),
+            file_id: "new-id".into(),
+            data_path: "/new".into(),
+        });
+        write_games(&path, &games).unwrap();
+        assert_eq!(read_games(&path).unwrap(), games);
+        games[1].file_id = "old-id".into();
+        assert!(write_games(&path, &games).is_err());
+        assert_eq!(read_games(&path).unwrap()[1].file_id, "new-id");
+    }
+
+    #[test]
+    fn resolves_only_matching_saved_game_paths() {
+        let dir = TestDir::new();
+        let source = dir.0.join("source");
+        fs::write(&source, b"save").unwrap();
+        let game = Game {
+            name: "Game".into(),
+            file_id: "game-id".into(),
+            data_path: source.to_str().unwrap().into(),
+        };
+        let plan = vec![("game-id".into(), false)];
+        assert_eq!(
+            prepare_plan(&plan, &[game.clone()], &[game.clone()]).unwrap(),
+            vec![(false, source)]
+        );
+        let mut changed = game.clone();
+        changed.data_path = "/different".into();
+        assert!(prepare_plan(&plan, &[changed], &[game.clone()]).is_err());
+        assert!(
+            prepare_plan(
+                &[("unknown".into(), true)],
+                &[game.clone()],
+                &[game.clone()]
+            )
+            .is_err()
+        );
+        assert!(
+            prepare_plan(
+                &[("game-id".into(), true), ("game-id".into(), false)],
+                &[game.clone(), game.clone()],
+                &[game]
+            )
+            .is_err()
+        );
+    }
 }

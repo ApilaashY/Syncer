@@ -76,6 +76,6 @@ pub fn serialize(data: &FileMetadata) -> serde_json::Result<String> {
     Ok(payload)
 }
 
-pub fn deserialize(data: &str) -> serde_json::Result<FileMetadata> {
+pub fn _deserialize(data: &str) -> serde_json::Result<FileMetadata> {
     serde_json::from_str(data)
 }
