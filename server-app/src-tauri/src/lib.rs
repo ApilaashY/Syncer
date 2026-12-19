@@ -231,7 +231,7 @@ async fn submit_game_plan(
         read_games(&games_file(&app)?)?
     };
     let paths = prepare_plan(&game_plan, &games, &saved)?;
-    let encoded_plan = network::encode_plan(&game_plan)?;
+    let encoded_plan = network::encode_plan(&game_plan, &paths)?;
     let temp_store = app
         .path()
         .app_cache_dir()
@@ -240,8 +240,11 @@ async fn submit_game_plan(
     let mut stream = network::take_connection(&state)?;
     tauri::async_runtime::spawn_blocking(move || {
         let _active = ActiveTransfer { app, state };
-        network::transfer(&mut stream, &encoded_plan, &paths, &temp_store)?;
-        Ok(format!("Synced {} item(s)", game_plan.len()))
+        let count = network::transfer(&mut stream, &encoded_plan, &paths, &temp_store)?;
+        Ok(format!(
+            "Synced {count} item(s); skipped {}",
+            game_plan.len() - count
+        ))
     })
     .await
     .map_err(|e| e.to_string())?

@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
-use std::io::{self, Write};
+use std::io::{self, Read};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -11,7 +11,7 @@ use tauri::{AppHandle, Emitter};
 const PORT: u16 = 7878;
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
 const STATUS_INTERVAL: Duration = Duration::from_secs(3);
-const MAX_PLAN_SIZE: usize = 1024 * 1024;
+const TAILSCALE_START_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -293,6 +293,69 @@ pub fn connected(state: &ServerState) -> Result<bool, String> {
     Ok(inner.waiting.is_some() || inner.active.is_some())
 }
 
+fn run_tailscale_up(executable: &str, timeout: Duration) -> Result<Output, String> {
+    fn read_output(
+        mut pipe: impl Read + Send + 'static,
+    ) -> thread::JoinHandle<io::Result<Vec<u8>>> {
+        thread::spawn(move || {
+            let mut output = Vec::new();
+            pipe.read_to_end(&mut output).map(|_| output)
+        })
+    }
+
+    let mut child = Command::new(executable)
+        .arg("up")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Could not start Tailscale: {e}"))?;
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+    let stdout = read_output(stdout);
+    let stderr = read_output(stderr);
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
+            Ok(None) => {
+                if let Err(error) = child.kill() {
+                    if child.try_wait().map_err(|e| e.to_string())?.is_none() {
+                        return Err(format!(
+                            "Could not stop timed-out Tailscale command: {error}"
+                        ));
+                    }
+                }
+                child.wait().map_err(|e| e.to_string())?;
+                return Err(format!(
+                    "Could not start Tailscale: command timed out after {timeout:?}"
+                ));
+            }
+            Err(error) => {
+                let cleanup = child.kill().and_then(|_| child.wait().map(|_| ()));
+                return Err(match cleanup {
+                    Ok(()) => format!("Could not wait for Tailscale: {error}"),
+                    Err(cleanup) => format!(
+                        "Could not wait for Tailscale: {error}; could not stop command: {cleanup}"
+                    ),
+                });
+            }
+        }
+    };
+    let read = |handle: thread::JoinHandle<io::Result<Vec<u8>>>| {
+        handle
+            .join()
+            .map_err(|_| "Failed to read Tailscale output".to_string())?
+            .map_err(|e| format!("Failed to read Tailscale output: {e}"))
+    };
+    Ok(Output {
+        status,
+        stdout: read(stdout)?,
+        stderr: read(stderr)?,
+    })
+}
+
 pub fn start_tailscale(state: &ServerState) -> Result<(), String> {
     let _guard = state.tailscale_lock.try_lock().map_err(|e| e.to_string())?;
     #[cfg(target_os = "macos")]
@@ -326,10 +389,7 @@ pub fn start_tailscale(state: &ServerState) -> Result<(), String> {
             }
         }
     }
-    let output = Command::new(tailscale_executable())
-        .args(["up", "--timeout=20s"])
-        .output()
-        .map_err(|e| format!("Could not start Tailscale: {e}"))?;
+    let output = run_tailscale_up(&tailscale_executable(), TAILSCALE_START_TIMEOUT)?;
     if output.status.success() {
         Ok(())
     } else {
@@ -372,20 +432,62 @@ pub fn finish_connection(app: &AppHandle, state: &ServerState) {
     }
 }
 
-pub fn encode_plan(plan: &[(String, bool)]) -> Result<Vec<u8>, String> {
-    let data = serde_json::to_vec(plan).map_err(|e| e.to_string())?;
-    if data.len() > MAX_PLAN_SIZE {
-        return Err("Game plan is too large".into());
+pub fn encode_plan(
+    plan: &[(String, bool)],
+    paths: &[(bool, PathBuf)],
+) -> Result<syncer_client::protocol::GamePlan, String> {
+    use syncer_client::protocol::{DataKind, GamePlan, PlanItem, VERSION};
+    if plan.len() != paths.len() {
+        return Err("Game plan does not match the selected paths".into());
     }
-    Ok(data)
+    let mut items = Vec::with_capacity(plan.len());
+    for ((id, client_sends), (path_direction, path)) in plan.iter().zip(paths) {
+        if client_sends != path_direction {
+            return Err("Game plan direction does not match the selected path".into());
+        }
+        let kind = match std::fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.file_type().is_file() => Some(DataKind::File),
+            Ok(metadata) if metadata.file_type().is_dir() => Some(DataKind::Folder),
+            Ok(_) => {
+                return Err(format!(
+                    "Not a regular file or directory: {}",
+                    path.display()
+                ));
+            }
+            Err(error) if *client_sends && error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(format!("Cannot access {}: {error}", path.display())),
+        };
+        let name = if *client_sends {
+            None
+        } else {
+            Some(
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .filter(|name| !name.is_empty() && !name.contains('\\'))
+                    .ok_or_else(|| format!("Invalid filename: {}", path.display()))?
+                    .to_owned(),
+            )
+        };
+        items.push(PlanItem {
+            file_id: id.clone(),
+            client_sends: *client_sends,
+            kind,
+            name,
+        });
+    }
+    Ok(GamePlan {
+        version: VERSION,
+        items,
+    })
 }
 
 pub fn transfer(
     stream: &mut TcpStream,
-    data: &[u8],
+    plan: &syncer_client::protocol::GamePlan,
     paths: &[(bool, PathBuf)],
     temp_store: &Path,
-) -> Result<(), String> {
+) -> Result<usize, String> {
+    use syncer_client::protocol::{self, PlanResponse};
     stream.set_nonblocking(false).map_err(|e| e.to_string())?;
     stream
         .set_read_timeout(Some(IO_TIMEOUT))
@@ -393,27 +495,36 @@ pub fn transfer(
     stream
         .set_write_timeout(Some(IO_TIMEOUT))
         .map_err(|e| e.to_string())?;
+    protocol::write_frame(stream, plan).map_err(|e| e.to_string())?;
+    stream.set_read_timeout(None).map_err(|e| e.to_string())?;
+    let response: std::io::Result<PlanResponse> = protocol::read_frame(stream);
     stream
-        .write_all(&(data.len() as u32).to_be_bytes())
+        .set_read_timeout(Some(IO_TIMEOUT))
         .map_err(|e| e.to_string())?;
-    stream.write_all(&data).map_err(|e| e.to_string())?;
-    stream.flush().map_err(|e| e.to_string())?;
-    for (client_sends, path) in paths {
+    let response = response.map_err(|e| format!("Could not receive plan response: {e}"))?;
+    if response.version != protocol::VERSION || response.accepted.len() != paths.len() {
+        return Err("Invalid game plan response".into());
+    }
+    let mut count = 0;
+    for ((client_sends, path), accepted) in paths.iter().zip(response.accepted) {
+        if !accepted {
+            continue;
+        }
         if *client_sends {
             syncer_client::transfer::receive_data(stream, path, temp_store)
         } else {
             syncer_client::transfer::send_data(stream, path)
         }
         .map_err(|e| format!("Transfer for {} failed: {e}", path.display()))?;
+        count += 1;
     }
-    Ok(())
+    Ok(count)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
-    use std::io::Read;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
@@ -479,7 +590,7 @@ if [ "$1" = "status" ]; then
   printf '%s\n' '{"BackendState":"Stopped","Self":null}'
   exit 0
 fi
-if [ "$1" = "up" ]; then exit 0; fi
+if [ "$1" = "up" ] && [ "$#" -eq 1 ]; then exit 0; fi
 exit 1
 "#,
         )
@@ -502,11 +613,33 @@ exit 1
             String::from_utf8_lossy(&output.stderr)
         );
         let calls = fs::read_to_string(log).unwrap();
-        assert_eq!(
-            calls.lines().filter(|line| line.starts_with("up ")).count(),
-            1
-        );
-        assert!(calls.lines().any(|line| line == "up --timeout=20s"));
+        assert_eq!(calls.lines().filter(|line| *line == "up").count(), 1);
+        assert!(!calls.lines().any(|line| line.starts_with("up ")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tailscale_start_reports_errors_and_times_out() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TestDir::new();
+        let executable = dir.0.join("tailscale");
+        fs::write(
+            &executable,
+            "#!/bin/sh\nprintf 'permission denied' >&2\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let executable = executable.to_str().unwrap();
+        let output = run_tailscale_up(executable, Duration::from_secs(2)).unwrap();
+        assert!(!output.status.success());
+        assert_eq!(command_error(&output), "permission denied");
+
+        fs::write(executable, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        let started = Instant::now();
+        let error = run_tailscale_up(executable, Duration::from_millis(150)).unwrap_err();
+        assert!(error.contains("timed out"));
+        assert!(started.elapsed() < Duration::from_secs(3));
     }
 
     #[test]
@@ -523,30 +656,130 @@ exit 1
         let temp = dir.0.join("server-temp");
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            let plan = vec![("upload".into(), true), ("download".into(), false)];
-            let paths = vec![(true, server_receive.clone()), (false, server_send)];
-            transfer(&mut stream, &encode_plan(&plan).unwrap(), &paths, &temp).unwrap();
+            let plan = vec![
+                ("upload".into(), true),
+                ("download".into(), false),
+                ("skip".into(), true),
+            ];
+            let paths = vec![
+                (true, server_receive.clone()),
+                (false, server_send),
+                (true, temp.join("skipped")),
+            ];
+            assert_eq!(
+                transfer(
+                    &mut stream,
+                    &encode_plan(&plan, &paths).unwrap(),
+                    &paths,
+                    &temp
+                )
+                .unwrap(),
+                2
+            );
             assert_eq!(fs::read(server_receive).unwrap(), b"client save");
         });
         let mut client = TcpStream::connect(addr).unwrap();
-        let mut header = [0; 4];
-        client.read_exact(&mut header).unwrap();
-        let mut data = vec![0; u32::from_be_bytes(header) as usize];
-        client.read_exact(&mut data).unwrap();
-        let plan: Vec<(String, bool)> = serde_json::from_slice(&data).unwrap();
-        assert_eq!(
-            plan,
-            vec![("upload".into(), true), ("download".into(), false)]
-        );
-        syncer_client::transfer::send_data(&mut client, &client_send).unwrap();
-        syncer_client::transfer::receive_data(
-            &mut client,
-            &client_receive,
-            &dir.0.join("client-temp"),
+        let config_path = dir.0.join("config.json");
+        fs::write(
+            &config_path,
+            serde_json::json!({
+                "tmp-store": dir.0.join("client-temp"),
+                "target-ip": "preserved",
+                "saves": []
+            })
+            .to_string(),
         )
         .unwrap();
+        let mut config = syncer_client::connection::ClientConfig::load(&config_path).unwrap();
+        let result =
+            syncer_client::connection::sync(&mut client, &config_path, &mut config, |item| {
+                Ok(match item.file_id.as_str() {
+                    "upload" => Some(client_send.clone()),
+                    "download" => Some(client_receive.clone()),
+                    "skip" => None,
+                    _ => panic!("unexpected ID"),
+                })
+            })
+            .unwrap();
+        assert_eq!(result, "Synced 2 item(s); skipped 1");
         server.join().unwrap();
         assert_eq!(fs::read(client_receive).unwrap(), vec![7; 5000]);
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(config_path).unwrap()).unwrap();
+        assert_eq!(saved["target-ip"], "preserved");
+        assert_eq!(saved["saves"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn waits_for_client_approval_beyond_transfer_timeout() {
+        use syncer_client::protocol::{self, GamePlan, PlanResponse};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let plan = vec![("skipped".into(), true)];
+            let paths = vec![(true, PathBuf::from("unused"))];
+            transfer(
+                &mut stream,
+                &encode_plan(&plan, &paths).unwrap(),
+                &paths,
+                Path::new("."),
+            )
+        });
+        let mut client = TcpStream::connect(address).unwrap();
+        let _: GamePlan = protocol::read_frame(&mut client).unwrap();
+        thread::sleep(IO_TIMEOUT + Duration::from_millis(250));
+        protocol::write_frame(
+            &mut client,
+            &PlanResponse {
+                version: protocol::VERSION,
+                accepted: vec![false],
+            },
+        )
+        .unwrap();
+        assert_eq!(server.join().unwrap().unwrap(), 0);
+    }
+
+    #[test]
+    fn rejects_invalid_plan_response_before_transferring() {
+        use syncer_client::protocol::{self, GamePlan, PlanResponse};
+
+        let dir = TestDir::new();
+        let source = dir.0.join("source");
+        fs::write(&source, b"save").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let plan = vec![("game".into(), false)];
+            let paths = vec![(false, source)];
+            transfer(
+                &mut stream,
+                &encode_plan(&plan, &paths).unwrap(),
+                &paths,
+                Path::new("."),
+            )
+        });
+        let mut client = TcpStream::connect(address).unwrap();
+        let _: GamePlan = protocol::read_frame(&mut client).unwrap();
+        protocol::write_frame(
+            &mut client,
+            &PlanResponse {
+                version: protocol::VERSION,
+                accepted: vec![],
+            },
+        )
+        .unwrap();
+        assert!(
+            server
+                .join()
+                .unwrap()
+                .unwrap_err()
+                .contains("Invalid game plan response")
+        );
+        let mut byte = [0];
+        assert_eq!(client.read(&mut byte).unwrap(), 0);
     }
 
     #[test]

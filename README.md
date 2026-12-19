@@ -16,8 +16,9 @@ end-to-end on a Miyoo Mini+.
     game-plan handling.
   - [`src/client_text.rs`](client-app/src/client_text.rs): command-line client for
     testing from a computer without a handheld.
-  - [`src/filedata.rs`](client-app/src/filedata.rs): retained metadata and JSON helpers.
+  - [`src/onion_picker.rs`](client-app/src/onion_picker.rs): OnionOS path picker.
 - [`src/transfer.rs`](src/transfer.rs): shared file and folder transfer protocol.
+- [`src/protocol.rs`](src/protocol.rs): game-plan negotiation protocol.
 - [`server-app/`](server-app/): Tauri desktop application.
   - [`src/App.tsx`](server-app/src/App.tsx): React interface and saved games list.
   - [`src-tauri/src/lib.rs`](server-app/src-tauri/src/lib.rs): Tauri commands
@@ -71,8 +72,7 @@ Use one `KEY=VALUE` per line. Blank lines and lines beginning with `#` are
 ignored; inline comments are **not** stripped. Prefer absolute file paths,
 especially when launching from the handheld's UI.
 
-File IDs and paths are configured separately in
-[`client-app/src/config.json`](client-app/src/config.json):
+File IDs and paths use JSON configuration:
 
 ```json
 {
@@ -87,8 +87,14 @@ File IDs and paths are configured separately in
 `store_url` is the exact local file or folder path, not its parent. The same
 IDs must be configured on the server. `tmp-store` is a directory used to
 stage incoming data. Paths should be absolute; relative paths are resolved
-against the client's working directory. This JSON is embedded at build time,
-so changing it requires rebuilding the client.
+against the client's working directory. The handheld reads
+`/mnt/SDCARD/App/Syncer/config.json`; if it does not exist, the initial
+configuration is taken from the embedded
+[`client-app/src/config.json`](client-app/src/config.json). Accepted new IDs
+are saved to the handheld's configuration file and do not require a rebuild.
+When using the local `syncer.conf` fallback, the client uses `config.json` in
+the same directory instead. Use a suitable handheld configuration and
+temporary directory before syncing.
 
 ## Configure and run the desktop server
 
@@ -112,13 +118,21 @@ Existing games without IDs must be assigned one before syncing.
 
 ## Run a sync
 
-1. Back up the saves and stop the emulator on both devices. Configure matching
-   file IDs on the client and in the desktop app.
+1. Back up the saves and stop the emulator on both devices. Add the games and
+   file IDs in the desktop app.
 2. Launch the desktop app. If Tailscale is disconnected, click **Start
    Tailscale**. Once it is connected, the server listens on its Tailscale
    IPv4 address.
 3. Launch the handheld client. Once the desktop app shows it connected, choose
-   an action for each game and click **Sync**.
+   an action for each game and click **Sync**. For an unknown ID, the client
+   asks whether to add it and where its local data belongs. Declined IDs are
+   skipped; accepted IDs are saved for later.
+
+On OnionOS, the picker uses the system terminal and selection menu. Navigate
+with the D-pad and A; START cancels. Choose an existing file or folder, or
+for an incoming item choose the suggested name inside the current folder.
+Existing destination data may be overwritten or merged after confirmation.
+The picker and handheld deployment have not yet been tested on a device.
 
 The handheld client runs `tailscale up` and `tailscale down`, which affects
 that device's Tailscale connection even if it was already in use. The desktop
@@ -143,24 +157,29 @@ The text client uses the same connection and transfer code as the handheld
 client, but does not run `tailscale up` or `tailscale down`. Start a compatible
 server first and make sure its address is reachable. If using a Tailscale
 address, connect Tailscale separately on the computer running the text client.
-Configure test file IDs and paths in the embedded JSON before building. From
-the repository root:
+The text client reads [`client-app/src/config.json`](client-app/src/config.json)
+at runtime, including its `target-ip` field, and saves accepted mappings there.
+Set `SYNCER_CONFIG` to use another JSON file. From the repository root:
 
 ```sh
-cargo run --bin client-text -- 100.101.102.103:7878
+cargo run --bin client-text
 ```
 
-Replace the address with the server's address if it runs on another machine;
-the port defaults to `7878` when omitted. This client takes its target from
-the command line and uses the same embedded file configuration as the
-handheld client; it does not read `syncer.conf`.
+Set `target-ip` to the server's address; the port defaults to `7878` when
+omitted. For an unknown ID, answer the terminal prompt and enter the exact
+local path. The text client does not read `syncer.conf`.
 
 ## How synchronization works
 
-The client first reads a game plan: a four-byte big-endian JSON length followed
-by an array such as `[["game-save", true], ["game-folder", false]]`. `true`
-means the client sends; `false` means it receives. The client resolves every
-ID in its config before starting the transfers, then processes them in order.
+The server sends a versioned, length-prefixed JSON game plan with each ID,
+direction, and available file or folder metadata. The client resolves or
+prompts for each ID, then sends a length-prefixed acceptance list. Both sides
+skip declined items and transfer the remaining items in order. The server
+waits for the user's response before starting transfers. Client-only IDs are
+not advertised to the desktop.
+
+This changes the wire protocol: rebuild and update both the client and server
+together. Older versions cannot sync with this version.
 
 For each item, the sender writes a type byte (`0` for file, `1` for folder).
 A folder is followed by a length-prefixed JSON array of relative file paths,

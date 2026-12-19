@@ -1,8 +1,12 @@
 use std::fs;
 use std::io::{Cursor, ErrorKind, Read, Write};
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::Duration;
+use syncer_client::connection::{self, ClientConfig};
+use syncer_client::protocol::{self, DataKind, GamePlan, PlanItem, PlanResponse};
 use syncer_client::transfer;
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
@@ -199,15 +203,226 @@ fn rejects_symlink_folder_entries_on_both_sides() {
 }
 
 #[test]
-fn requires_one_target_argument() {
-    for args in [vec![], vec!["localhost", "extra"]] {
-        let output = Command::new(env!("CARGO_BIN_EXE_client-text"))
-            .args(args)
-            .output()
+fn prompts_for_unknown_ids_and_persists_accepted_mapping() {
+    let dir = TestDir::new();
+    let config = dir.0.join("config.json");
+    let destination = dir.0.join("received.sav");
+    let source = dir.0.join("source.sav");
+    fs::write(&source, b"saved data").unwrap();
+
+    for existing in [false, true] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        if !existing {
+            fs::write(
+                &config,
+                serde_json::json!({
+                    "target-ip": address.to_string(),
+                    "tmp-store": dir.0.join("temp"),
+                    "saves": [],
+                    "custom-setting": "preserved"
+                })
+                .to_string(),
+            )
             .unwrap();
-        assert!(!output.status.success());
-        assert!(String::from_utf8_lossy(&output.stderr).contains("Usage:"));
+        } else {
+            let mut json: serde_json::Value =
+                serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+            json["target-ip"] = address.to_string().into();
+            fs::write(&config, serde_json::to_vec(&json).unwrap()).unwrap();
+        }
+        let server_source = source.clone();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let plan = GamePlan {
+                version: protocol::VERSION,
+                items: vec![
+                    PlanItem {
+                        file_id: "new-id".into(),
+                        client_sends: false,
+                        kind: Some(DataKind::File),
+                        name: Some("source.sav".into()),
+                    },
+                    PlanItem {
+                        file_id: "skip-id".into(),
+                        client_sends: true,
+                        kind: None,
+                        name: None,
+                    },
+                ],
+            };
+            protocol::write_frame(&mut stream, &plan).unwrap();
+            let response: PlanResponse = protocol::read_frame(&mut stream).unwrap();
+            assert_eq!(response.accepted, [true, false]);
+            transfer::send_data(&mut stream, &server_source).unwrap();
+        });
+        let mut child = Command::new(env!("CARGO_BIN_EXE_client-text"))
+            .env("SYNCER_CONFIG", &config)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = if existing {
+            "n\n".to_string()
+        } else {
+            format!("y\n{}\nn\n", destination.display())
+        };
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        server.join().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(stdout.contains("Unknown file ID: new-id"), !existing);
+        assert!(stdout.contains("Synced 1 item(s); skipped 1"));
+        assert_eq!(fs::read(&destination).unwrap(), b"saved data");
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        assert_eq!(saved["custom-setting"], "preserved");
+        assert_eq!(saved["saves"].as_array().unwrap().len(), 1);
+        assert_eq!(saved["saves"][0]["file_id"], "new-id");
     }
+}
+
+#[test]
+fn waits_for_game_plan_beyond_read_timeout() {
+    let dir = TestDir::new();
+    let path = dir.0.join("config.json");
+    fs::write(
+        &path,
+        serde_json::json!({"tmp-store": dir.0, "saves": []}).to_string(),
+    )
+    .unwrap();
+    let mut config = ClientConfig::load(&path).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        thread::sleep(Duration::from_millis(150));
+        protocol::write_frame(
+            &mut stream,
+            &GamePlan {
+                version: protocol::VERSION,
+                items: vec![],
+            },
+        )
+        .unwrap();
+        let response: PlanResponse = protocol::read_frame(&mut stream).unwrap();
+        assert!(response.accepted.is_empty());
+    });
+    let mut stream = std::net::TcpStream::connect(address).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_millis(25)))
+        .unwrap();
+    assert_eq!(
+        connection::sync(&mut stream, &path, &mut config, |_| panic!(
+            "unexpected prompt"
+        ))
+        .unwrap(),
+        "Synced 0 item(s); skipped 0"
+    );
+    assert_eq!(
+        stream.read_timeout().unwrap(),
+        Some(Duration::from_millis(25))
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn rejects_unsafe_suggested_name_before_prompt_or_transfer() {
+    let dir = TestDir::new();
+    let path = dir.0.join("config.json");
+    fs::write(
+        &path,
+        serde_json::json!({"tmp-store": dir.0, "saves": []}).to_string(),
+    )
+    .unwrap();
+    let mut config = ClientConfig::load(&path).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        protocol::write_frame(
+            &mut stream,
+            &GamePlan {
+                version: protocol::VERSION,
+                items: vec![PlanItem {
+                    file_id: "unsafe".into(),
+                    client_sends: false,
+                    kind: Some(DataKind::File),
+                    name: Some("../escape".into()),
+                }],
+            },
+        )
+        .unwrap();
+        let mut byte = [0];
+        assert_eq!(stream.read(&mut byte).unwrap(), 0);
+    });
+    let mut stream = std::net::TcpStream::connect(address).unwrap();
+    assert!(
+        connection::sync(&mut stream, &path, &mut config, |_| panic!(
+            "unexpected prompt"
+        ))
+        .unwrap_err()
+        .to_string()
+        .contains("Invalid suggested name")
+    );
+    drop(stream);
+    server.join().unwrap();
+}
+
+#[test]
+fn rejects_legacy_plan_before_prompt_or_transfer() {
+    let dir = TestDir::new();
+    let path = dir.0.join("config.json");
+    fs::write(
+        &path,
+        serde_json::json!({"tmp-store": dir.0, "saves": []}).to_string(),
+    )
+    .unwrap();
+    let mut config = ClientConfig::load(&path).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        protocol::write_frame(&mut stream, &serde_json::json!([["old-id", false]])).unwrap();
+        let mut byte = [0];
+        assert_eq!(stream.read(&mut byte).unwrap(), 0);
+    });
+    let mut stream = std::net::TcpStream::connect(address).unwrap();
+    assert!(
+        connection::sync(&mut stream, &path, &mut config, |_| panic!(
+            "unexpected prompt"
+        ))
+        .is_err()
+    );
+    drop(stream);
+    server.join().unwrap();
+}
+
+#[test]
+fn mapping_requires_existing_source_and_matching_destination_type() {
+    let dir = TestDir::new();
+    let existing = dir.0.join("folder");
+    fs::create_dir(&existing).unwrap();
+    let mut item = PlanItem {
+        file_id: "x".into(),
+        client_sends: true,
+        kind: Some(DataKind::File),
+        name: None,
+    };
+    assert!(connection::validate_mapping(&item, &existing).is_err());
+    assert!(connection::validate_mapping(&item, &dir.0.join("missing")).is_err());
+    item.client_sends = false;
+    assert!(connection::validate_mapping(&item, &dir.0.join("new-file")).is_ok());
 }
 
 #[test]

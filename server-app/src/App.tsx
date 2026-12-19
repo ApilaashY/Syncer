@@ -332,7 +332,7 @@ function App() {
       dataPath,
     }));
     setBusy(true);
-    setStatus("Sending game plan...");
+    setStatus("Waiting for client selections and syncing...");
     try {
       const result = await invoke<string>("submit_game_plan", { gamePlan, games: selectedGames });
       setStatus(result);

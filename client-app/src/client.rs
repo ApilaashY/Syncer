@@ -4,6 +4,8 @@ use std::time::Duration;
 
 use syncer_client::connection;
 
+mod onion_picker;
+
 const CONFIG_PATHS: [&str; 2] = ["/mnt/SDCARD/App/Syncer/syncer.conf", "./syncer.conf"];
 
 // ---------- Config ----------
@@ -11,13 +13,14 @@ const CONFIG_PATHS: [&str; 2] = ["/mnt/SDCARD/App/Syncer/syncer.conf", "./syncer
 struct Config {
     target: String,
     tailscale: String,
+    data_config_path: std::path::PathBuf,
 }
 
 /// Parses `KEY=VALUE` lines; `#` starts a comment.
 fn load_config() -> Result<Config, String> {
-    let text = CONFIG_PATHS
+    let (path, text) = CONFIG_PATHS
         .iter()
-        .find_map(|p| fs::read_to_string(p).ok())
+        .find_map(|p| fs::read_to_string(p).ok().map(|text| (p, text)))
         .ok_or_else(|| format!("No config found: {}", CONFIG_PATHS.join(" or ")))?;
 
     let mut target = None;
@@ -36,8 +39,18 @@ fn load_config() -> Result<Config, String> {
             }
         }
     }
-    let target = target.filter(|t| !t.is_empty()).ok_or("TARGET missing in config")?;
-    Ok(Config { target, tailscale })
+    let target = target
+        .filter(|t| !t.is_empty())
+        .ok_or("TARGET missing in config")?;
+    let data_config_path = std::path::Path::new(path)
+        .parent()
+        .unwrap_or(std::path::Path::new("."))
+        .join("config.json");
+    Ok(Config {
+        target,
+        tailscale,
+        data_config_path,
+    })
 }
 
 // ---------- Minimal framebuffer UI ----------
@@ -64,7 +77,13 @@ impl Ui {
             .and_then(|s| s.trim().parse().ok())
             .unwrap_or(32);
         let fb = OpenOptions::new().write(true).open("/dev/fb0").ok();
-        Ui { fb, w, h: h.min(480), bpp, lines: Vec::new() }
+        Ui {
+            fb,
+            w,
+            h: h.min(480),
+            bpp,
+            lines: Vec::new(),
+        }
     }
 
     fn log(&mut self, msg: &str) {
@@ -91,7 +110,9 @@ impl Ui {
         let start = rows.len().saturating_sub(max_rows);
         for (r, line) in rows[start..].iter().enumerate() {
             for (ci, ch) in line.chars().enumerate() {
-                let Some(glyph) = font8x8::legacy::BASIC_LEGACY.get(ch as usize) else { continue };
+                let Some(glyph) = font8x8::legacy::BASIC_LEGACY.get(ch as usize) else {
+                    continue;
+                };
                 for (gy, bits) in glyph.iter().enumerate() {
                     for gx in 0..8 {
                         if bits >> gx & 1 == 0 {
@@ -129,6 +150,15 @@ fn main() {
         }
     };
     ui.log(&format!("Target: {}", cfg.target));
+    let config_path = &cfg.data_config_path;
+    let mut data_config = match connection::ClientConfig::load_or_embedded(config_path) {
+        Ok(config) => config,
+        Err(error) => {
+            ui.log(&format!("Could not load client config: {error}"));
+            std::thread::sleep(Duration::from_secs(5));
+            return;
+        }
+    };
 
     ui.log("Starting Tailscale...");
     let result = match connection::tailscale(&cfg.tailscale, "up") {
@@ -139,7 +169,8 @@ fn main() {
                 .map_err(|e| format!("Connect failed: {e}"))
                 .and_then(|mut s| {
                     ui.log("Syncing...");
-                    connection::sync(&mut s).map_err(|e| format!("Transfer failed: {e}"))
+                    connection::sync(&mut s, config_path, &mut data_config, onion_picker::choose)
+                        .map_err(|e| format!("Transfer failed: {e}"))
                 })
         }
     };

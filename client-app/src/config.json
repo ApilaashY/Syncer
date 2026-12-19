@@ -1,9 +1,14 @@
 {
   "tmp-store": "./",
+  "target-ip": "100.120.113.56:7878",
   "saves": [
     {
-      "file_id": "fun-game",
-      "store_url": "./client"
+      "file_id": "Hif",
+      "store_url": "./client/hif/file.pdf"
+    },
+    {
+      "file_id": "Waterloo",
+      "store_url": "./client/wat/"
     }
   ]
 }
