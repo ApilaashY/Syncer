@@ -94,47 +94,67 @@ impl Ui {
 
     fn draw(&mut self) {
         let Some(fb) = self.fb.as_mut() else { return };
-        let (w, h, bytes) = (self.w, self.h, self.bpp / 8);
-        let scale = 2;
-        let mut buf = vec![0u8; w * h * bytes];
-        let max_cols = w / (8 * scale) - 2;
-        let max_rows = h / (8 * scale + 4) - 2;
+        let buf = render(self.w, self.h, self.bpp / 8, &self.lines);
+        use std::io::Seek;
+        let _ = fb.seek(std::io::SeekFrom::Start(0));
+        let _ = fb.write_all(&buf);
+    }
+}
 
-        let mut rows: Vec<String> = vec!["== SYNCER ==".into(), String::new()];
-        for l in &self.lines {
-            let chars: Vec<char> = l.chars().collect();
-            for c in chars.chunks(max_cols.max(1)) {
-                rows.push(c.iter().collect());
-            }
+fn render(w: usize, h: usize, bytes: usize, lines: &[String]) -> Vec<u8> {
+    let scale = 2;
+    let mut buf = vec![0u8; w * h * bytes];
+    let max_cols = w / (8 * scale) - 2;
+    let max_rows = h / (8 * scale + 4) - 2;
+
+    let mut rows: Vec<String> = vec!["== SYNCER ==".into(), String::new()];
+    for l in lines {
+        let chars: Vec<char> = l.chars().collect();
+        for c in chars.chunks(max_cols.max(1)) {
+            rows.push(c.iter().collect());
         }
-        let start = rows.len().saturating_sub(max_rows);
-        for (r, line) in rows[start..].iter().enumerate() {
-            for (ci, ch) in line.chars().enumerate() {
-                let Some(glyph) = font8x8::legacy::BASIC_LEGACY.get(ch as usize) else {
-                    continue;
-                };
-                for (gy, bits) in glyph.iter().enumerate() {
-                    for gx in 0..8 {
-                        if bits >> gx & 1 == 0 {
-                            continue;
-                        }
-                        for dy in 0..scale {
-                            for dx in 0..scale {
-                                let x = 16 + (ci * 8 + gx) * scale + dx;
-                                let y = 16 + r * (8 * scale + 4) + gy * scale + dy;
-                                if x < w && y < h {
-                                    let o = (y * w + x) * bytes;
-                                    buf[o..o + bytes].fill(0xFF);
-                                }
+    }
+    let start = rows.len().saturating_sub(max_rows);
+    for (r, line) in rows[start..].iter().enumerate() {
+        for (ci, ch) in line.chars().enumerate() {
+            let Some(glyph) = font8x8::legacy::BASIC_LEGACY.get(ch as usize) else {
+                continue;
+            };
+            for (gy, bits) in glyph.iter().enumerate() {
+                for gx in 0..8 {
+                    if bits >> gx & 1 == 0 {
+                        continue;
+                    }
+                    for dy in 0..scale {
+                        for dx in 0..scale {
+                            let x = 16 + (ci * 8 + gx) * scale + dx;
+                            let y = 16 + r * (8 * scale + 4) + gy * scale + dy;
+                            if x < w && y < h {
+                                let o = ((h - 1 - y) * w + (w - 1 - x)) * bytes;
+                                buf[o..o + bytes].fill(0xFF);
                             }
                         }
                     }
                 }
             }
         }
-        use std::io::Seek;
-        let _ = fb.seek(std::io::SeekFrom::Start(0));
-        let _ = fb.write_all(&buf);
+    }
+    buf
+}
+
+#[cfg(test)]
+mod tests {
+    use super::render;
+
+    #[test]
+    fn rotates_status_text_for_the_handheld_framebuffer() {
+        let (w, h) = (640, 480);
+        for bytes in [2, 4] {
+            let buf = render(w, h, bytes, &["A".into()]);
+            let pixel = |x, y| &buf[(y * w + x) * bytes..(y * w + x + 1) * bytes];
+            assert!(pixel(w - 1 - 20, h - 1 - 56).iter().all(|&b| b == 0xff));
+            assert!(pixel(20, 56).iter().all(|&b| b == 0));
+        }
     }
 }
 
