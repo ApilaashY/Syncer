@@ -6,6 +6,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use syncer_client::transfer::{self, DataSource};
 use tauri::{Manager, State};
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
@@ -16,7 +17,33 @@ struct Game {
     name: String,
     #[serde(default)]
     file_id: String,
+    /// Single file or folder. Empty when `files` is used.
+    #[serde(default)]
     data_path: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    files: Vec<GameFile>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+struct GameFile {
+    /// Identifies the file on both devices, whatever it is named on each.
+    label: String,
+    path: String,
+}
+
+impl Game {
+    fn source(&self) -> DataSource {
+        if self.files.is_empty() {
+            DataSource::Path(PathBuf::from(&self.data_path))
+        } else {
+            DataSource::Files(
+                self.files
+                    .iter()
+                    .map(|file| (file.label.clone(), PathBuf::from(&file.path)))
+                    .collect(),
+            )
+        }
+    }
 }
 
 fn games_file(app: &tauri::AppHandle) -> Result<PathBuf, String> {
@@ -36,8 +63,30 @@ fn read_games(path: &Path) -> Result<Vec<Game>, String> {
 fn validate_games(games: &[Game]) -> Result<(), String> {
     let mut ids = HashSet::new();
     for game in games {
-        if game.name.trim().is_empty() || game.data_path.trim().is_empty() {
-            return Err("Game names and paths cannot be empty".into());
+        if game.name.trim().is_empty() {
+            return Err("Game names cannot be empty".into());
+        }
+        if game.data_path.trim().is_empty() == game.files.is_empty() {
+            return Err("Each game needs either one path or a list of files".into());
+        }
+        let mut labels = HashSet::new();
+        let mut paths = HashSet::new();
+        for file in &game.files {
+            if file.label.is_empty()
+                || file.label.trim() != file.label
+                || !labels.insert(&file.label)
+            {
+                return Err(format!(
+                    "File labels for {} must be nonempty and unique",
+                    game.name
+                ));
+            }
+            if file.path.trim().is_empty() || !paths.insert(Path::new(&file.path)) {
+                return Err(format!(
+                    "File paths for {} must be nonempty and unique",
+                    game.name
+                ));
+            }
         }
         if !game.file_id.is_empty() {
             if game.file_id.trim() != game.file_id || !ids.insert(&game.file_id) {
@@ -140,6 +189,39 @@ fn set_game_file_id(
     Ok(updated)
 }
 
+fn replace_sources(
+    games: &mut [Game],
+    index: usize,
+    previous: &Game,
+    data_path: String,
+    files: Vec<GameFile>,
+) -> Result<Game, String> {
+    let game = games.get_mut(index).ok_or("Game no longer exists")?;
+    if game != previous {
+        return Err("Game list changed; restart Syncer before editing this game".into());
+    }
+    game.data_path = data_path;
+    game.files = files;
+    Ok(game.clone())
+}
+
+#[tauri::command]
+fn set_game_sources(
+    app: tauri::AppHandle,
+    state: State<'_, network::ServerState>,
+    index: usize,
+    previous: Game,
+    data_path: String,
+    files: Vec<GameFile>,
+) -> Result<Game, String> {
+    let _guard = state.games_lock.lock().map_err(|e| e.to_string())?;
+    let path = games_file(&app)?;
+    let mut games = read_games(&path)?;
+    let updated = replace_sources(&mut games, index, &previous, data_path, files)?;
+    write_games(&path, &games)?;
+    Ok(updated)
+}
+
 #[tauri::command]
 fn tailscale_status(
     state: State<'_, network::ServerState>,
@@ -164,7 +246,7 @@ fn prepare_plan(
     plan: &[(String, bool)],
     supplied: &[Game],
     saved: &[Game],
-) -> Result<Vec<(bool, PathBuf)>, String> {
+) -> Result<Vec<(bool, DataSource)>, String> {
     validate_games(saved)?;
     let mut selected = HashMap::new();
     for game in supplied {
@@ -191,18 +273,26 @@ fn prepare_plan(
         if *submitted != game {
             return Err(format!("Game {id} changed; reload the game list"));
         }
-        let path = PathBuf::from(&game.data_path);
+        let source = game.source();
         if !client_sends {
-            let metadata = fs::symlink_metadata(&path)
-                .map_err(|e| format!("Cannot send {}: {e}", path.display()))?;
-            if !metadata.file_type().is_file() && !metadata.file_type().is_dir() {
-                return Err(format!(
-                    "Cannot send {}: not a regular file or directory",
-                    path.display()
-                ));
+            match &source {
+                DataSource::Path(path) => {
+                    let metadata = fs::symlink_metadata(path)
+                        .map_err(|e| format!("Cannot send {}: {e}", path.display()))?;
+                    if !metadata.file_type().is_file() && !metadata.file_type().is_dir() {
+                        return Err(format!(
+                            "Cannot send {}: not a regular file or directory",
+                            path.display()
+                        ));
+                    }
+                }
+                DataSource::Files(files) => {
+                    transfer::existing_files(files)
+                        .map_err(|e| format!("Cannot send {}: {e}", game.name))?;
+                }
             }
         }
-        paths.push((*client_sends, path));
+        paths.push((*client_sends, source));
     }
     Ok(paths)
 }
@@ -240,10 +330,11 @@ async fn submit_game_plan(
     let mut stream = network::take_connection(&state)?;
     tauri::async_runtime::spawn_blocking(move || {
         let _active = ActiveTransfer { app, state };
-        let count = network::transfer(&mut stream, &encoded_plan, &paths, &temp_store)?;
-        Ok(format!(
-            "Synced {count} item(s); skipped {}",
-            game_plan.len() - count
+        let (count, missing) = network::transfer(&mut stream, &encoded_plan, &paths, &temp_store)?;
+        Ok(transfer::summary(
+            count,
+            game_plan.len() - count,
+            missing,
         ))
     })
     .await
@@ -266,6 +357,7 @@ pub fn run() {
             load_games,
             add_game,
             set_game_file_id,
+            set_game_sources,
             tailscale_status,
             start_tailscale,
             client_connection_status,
@@ -309,12 +401,57 @@ mod tests {
             name: "New".into(),
             file_id: "new-id".into(),
             data_path: "/new".into(),
+            files: vec![],
         });
         write_games(&path, &games).unwrap();
         assert_eq!(read_games(&path).unwrap(), games);
         games[1].file_id = "old-id".into();
         assert!(write_games(&path, &games).is_err());
         assert_eq!(read_games(&path).unwrap()[1].file_id, "new-id");
+    }
+
+    #[test]
+    fn converts_a_game_to_a_validated_file_set() {
+        let dir = TestDir::new();
+        let path = dir.0.join("games.json");
+        fs::write(
+            &path,
+            r#"[{"name":"Game","fileId":"id","dataPath":"/Game.srm"}]"#,
+        )
+        .unwrap();
+        let file = |label: &str, name: &str| GameFile {
+            label: label.into(),
+            path: dir.0.join(name).to_str().unwrap().into(),
+        };
+        let files = vec![file("srm", "Game.srm"), file("state", "Game.state")];
+        let mut games = read_games(&path).unwrap();
+        let previous = games[0].clone();
+        let updated =
+            replace_sources(&mut games, 0, &previous, String::new(), files.clone()).unwrap();
+        write_games(&path, &games).unwrap();
+        assert_eq!(read_games(&path).unwrap(), [updated.clone()]);
+        assert!(replace_sources(&mut games, 0, &previous, String::new(), files).is_err());
+
+        let plan = vec![("id".into(), false)];
+        assert!(prepare_plan(&plan, &games, &games).is_err());
+        fs::write(dir.0.join("Game.srm"), b"save").unwrap();
+        assert_eq!(
+            prepare_plan(&plan, &games, &games).unwrap(),
+            [(false, updated.source())]
+        );
+
+        for files in [
+            vec![],
+            vec![file("srm", "a"), file("srm", "b")],
+            vec![file("srm", "a"), file("state", "a")],
+            vec![file(" ", "a")],
+        ] {
+            games[0].files = files;
+            assert!(validate_games(&games).is_err());
+        }
+        games[0].files = vec![file("srm", "a")];
+        games[0].data_path = "/both".into();
+        assert!(validate_games(&games).is_err());
     }
 
     #[test]
@@ -326,11 +463,12 @@ mod tests {
             name: "Game".into(),
             file_id: "game-id".into(),
             data_path: source.to_str().unwrap().into(),
+            files: vec![],
         };
         let plan = vec![("game-id".into(), false)];
         assert_eq!(
             prepare_plan(&plan, &[game.clone()], &[game.clone()]).unwrap(),
-            vec![(false, source)]
+            vec![(false, DataSource::Path(source))]
         );
         let mut changed = game.clone();
         changed.data_path = "/different".into();

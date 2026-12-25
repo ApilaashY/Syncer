@@ -9,10 +9,19 @@ import "./App.css";
 type Direction = "miyoo" | "laptop" | "none";
 type GamePlan = [string, boolean][];
 
-interface SavedGame {
+interface GameFile {
+  label: string;
+  path: string;
+}
+
+interface GameSources {
+  dataPath: string;
+  files?: GameFile[];
+}
+
+interface SavedGame extends GameSources {
   name: string;
   fileId?: string;
-  dataPath: string;
 }
 
 interface Game extends SavedGame {
@@ -30,17 +39,39 @@ interface TailscaleStatus {
   error: string | null;
 }
 
-interface AddGameDialogProps {
+interface GameDialogProps {
+  game?: Game;
   existingIds: string[];
-  onAdd: (game: SavedGame & { fileId: string }) => Promise<void>;
+  onSave: (game: SavedGame & { fileId: string }) => Promise<void>;
   onClose: () => void;
 }
 
-function AddGameDialog({ existingIds, onAdd, onClose }: AddGameDialogProps) {
+interface FileRow extends GameFile {
+  key: number;
+}
+
+function hasValidSources(game: SavedGame) {
+  return typeof game.dataPath === "string" && (game.files === undefined || (Array.isArray(game.files) &&
+    game.files.every((file) => file && typeof file.label === "string" && typeof file.path === "string")));
+}
+
+/** Labels a file by its suffix, e.g. "Game.state.auto.png" becomes "state.auto.png". */
+function defaultLabel(path: string, used: string[]) {
+  const name = path.split(/[\\/]/).pop() ?? "";
+  const base = name.match(/.\.(state[^.]*(?:\.auto)?(?:\.png)?|ss\d+|[^.]+)$/i)?.[1] ?? "file";
+  let label = base;
+  for (let n = 2; used.includes(label); n++) label = `${base}-${n}`;
+  return label;
+}
+
+function GameDialog({ game, existingIds, onSave, onClose }: GameDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
-  const [name, setName] = useState("");
-  const [fileId, setFileId] = useState("");
-  const [dataPath, setDataPath] = useState("");
+  const nextKey = useRef(game?.files?.length ?? 0);
+  const [name, setName] = useState(game?.name ?? "");
+  const [fileId, setFileId] = useState(game?.fileId ?? "");
+  const [multiple, setMultiple] = useState(Boolean(game?.files?.length));
+  const [dataPath, setDataPath] = useState(game?.dataPath ?? "");
+  const [files, setFiles] = useState<FileRow[]>(() => (game?.files ?? []).map((file, key) => ({ ...file, key })));
   const [error, setError] = useState("");
   const [choosing, setChoosing] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -50,12 +81,31 @@ function AddGameDialog({ existingIds, onAdd, onClose }: AddGameDialogProps) {
     if (dialog && !dialog.open) dialog.showModal();
   }, []);
 
-  async function choosePath(directory: boolean) {
+  function addFiles(paths: string[]) {
+    const rows = [...files];
+    for (const path of paths) {
+      if (path && rows.some((row) => row.path === path)) continue;
+      const label = path ? defaultLabel(path, rows.map((row) => row.label)) : "";
+      rows.push({ key: nextKey.current++, label, path });
+    }
+    setFiles(rows);
+  }
+
+  function updateFile(key: number, changes: Partial<GameFile>) {
+    setFiles((current) => current.map((file) => file.key === key ? { ...file, ...changes } : file));
+  }
+
+  function chooseMode(useMultiple: boolean) {
+    setMultiple(useMultiple);
+    setError("");
+    if (useMultiple && files.length === 0 && dataPath.trim()) addFiles([dataPath]);
+  }
+
+  async function pick(action: () => Promise<void>) {
     setChoosing(true);
     setError("");
     try {
-      const selected = await open({ directory, multiple: false });
-      if (selected !== null) setDataPath(selected);
+      await action();
     } catch (e) {
       setError(`Could not open the path picker: ${e}. You can also enter a path manually.`);
     } finally {
@@ -63,22 +113,57 @@ function AddGameDialog({ existingIds, onAdd, onClose }: AddGameDialogProps) {
     }
   }
 
+  const choosePath = (directory: boolean) => pick(async () => {
+    const selected = await open({ directory, multiple: false });
+    if (selected !== null) setDataPath(selected);
+  });
+
+  const chooseFiles = () => pick(async () => {
+    const selected = await open({ directory: false, multiple: true });
+    if (selected !== null) addFiles(selected);
+  });
+
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const trimmedName = name.trim();
     const trimmedId = fileId.trim();
-    if (!trimmedName || !trimmedId || !dataPath.trim()) {
-      setError("Enter a game name, file ID, and path.");
+    if (!trimmedName || !trimmedId) {
+      setError("Enter a game name and file ID.");
       return;
     }
     if (existingIds.includes(trimmedId)) {
       setError("File IDs must be unique.");
       return;
     }
+    const savedFiles = files.map(({ label, path }) => ({ label: label.trim(), path }));
+    if (!multiple && !dataPath.trim()) {
+      setError("Enter a file or folder path.");
+      return;
+    }
+    if (multiple) {
+      if (savedFiles.length === 0) {
+        setError("Add at least one file.");
+        return;
+      }
+      if (savedFiles.some((file) => !file.label || !file.path.trim())) {
+        setError("Every file needs a label and a path.");
+        return;
+      }
+      if (new Set(savedFiles.map((file) => file.label)).size !== savedFiles.length ||
+          new Set(savedFiles.map((file) => file.path)).size !== savedFiles.length) {
+        setError("File labels and paths must be unique.");
+        return;
+      }
+    }
     setSaving(true);
     setError("");
     try {
-      await onAdd({ name: trimmedName, fileId: trimmedId, dataPath });
+      await onSave({
+        name: trimmedName,
+        fileId: trimmedId,
+        dataPath: multiple ? "" : dataPath,
+        files: multiple ? savedFiles : [],
+      });
     } catch (e) {
       setError(`Could not save game: ${e}`);
     } finally {
@@ -90,28 +175,91 @@ function AddGameDialog({ existingIds, onAdd, onClose }: AddGameDialogProps) {
     <dialog
       ref={dialogRef}
       className="game-dialog"
-      aria-labelledby="add-game-title"
+      aria-labelledby="game-dialog-title"
       onCancel={(event) => {
         event.preventDefault();
         if (!saving) onClose();
       }}
     >
       <form onSubmit={submit}>
-        <h2 id="add-game-title">Add New Game</h2>
-        <label htmlFor="game-name">Game name</label>
-        <input id="game-name" value={name} onChange={(e) => setName(e.target.value)} autoFocus required disabled={saving} />
-        <label htmlFor="game-file-id">File ID</label>
-        <input id="game-file-id" value={fileId} onChange={(e) => setFileId(e.target.value)} required disabled={saving} />
-        <label htmlFor="game-path">File or folder path</label>
-        <input id="game-path" value={dataPath} onChange={(e) => setDataPath(e.target.value)} required disabled={saving} />
-        <div className="path-actions">
-          <button type="button" onClick={() => choosePath(false)} disabled={choosing || saving}>Choose file</button>
-          <button type="button" onClick={() => choosePath(true)} disabled={choosing || saving}>Choose folder</button>
-        </div>
+        <h2 id="game-dialog-title">{game ? `Edit files for ${game.name}` : "Add New Game"}</h2>
+        {!game && (
+          <>
+            <label htmlFor="game-name">Game name</label>
+            <input id="game-name" value={name} onChange={(e) => setName(e.target.value)} autoFocus required disabled={saving} />
+            <label htmlFor="game-file-id">File ID</label>
+            <input id="game-file-id" value={fileId} onChange={(e) => setFileId(e.target.value)} required disabled={saving} />
+          </>
+        )}
+        <fieldset className="source-mode" disabled={choosing || saving}>
+          <legend>What to sync</legend>
+          <label>
+            <input type="radio" name="source-mode" checked={!multiple} onChange={() => chooseMode(false)} />
+            One file or folder
+          </label>
+          <label>
+            <input type="radio" name="source-mode" checked={multiple} onChange={() => chooseMode(true)} />
+            Multiple files
+          </label>
+        </fieldset>
+        {multiple ? (
+          <>
+            <p className="hint">
+              Labels match files between devices, so names and folders can differ. Files that do not exist yet are
+              skipped. If you change a label, the Miyoo asks for that file's path again.
+            </p>
+            {files.length > 0 && (
+              <ul className="file-rows">
+                {files.map((file, index) => (
+                  <li key={file.key}>
+                    <input
+                      aria-label={`Label for file ${index + 1}`}
+                      placeholder="Label"
+                      value={file.label}
+                      onChange={(e) => updateFile(file.key, { label: e.target.value })}
+                      disabled={saving}
+                    />
+                    <input
+                      aria-label={`Path for file ${index + 1}`}
+                      placeholder="Full path"
+                      title={file.path}
+                      value={file.path}
+                      onChange={(e) => updateFile(file.key, { path: e.target.value })}
+                      disabled={saving}
+                    />
+                    <button
+                      type="button"
+                      aria-label={`Remove file ${index + 1}`}
+                      onClick={() => setFiles((current) => current.filter((other) => other.key !== file.key))}
+                      disabled={choosing || saving}
+                    >
+                      Remove
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+            <div className="path-actions">
+              <button type="button" onClick={chooseFiles} disabled={choosing || saving}>Choose files</button>
+              <button type="button" onClick={() => addFiles([""])} disabled={choosing || saving}>Enter path manually</button>
+            </div>
+          </>
+        ) : (
+          <>
+            <label htmlFor="game-path">File or folder path</label>
+            <input id="game-path" value={dataPath} onChange={(e) => setDataPath(e.target.value)} required disabled={saving} />
+            <div className="path-actions">
+              <button type="button" onClick={() => choosePath(false)} disabled={choosing || saving}>Choose file</button>
+              <button type="button" onClick={() => choosePath(true)} disabled={choosing || saving}>Choose folder</button>
+            </div>
+          </>
+        )}
         {error && <p className="error" role="alert">{error}</p>}
         <div className="dialog-actions">
           <button type="button" onClick={onClose} disabled={saving}>Cancel</button>
-          <button type="submit" className="primary" disabled={choosing || saving}>{saving ? "Saving..." : "Add game"}</button>
+          <button type="submit" className="primary" disabled={choosing || saving}>
+            {saving ? "Saving..." : game ? "Save files" : "Add game"}
+          </button>
         </div>
       </form>
     </dialog>
@@ -127,6 +275,7 @@ function App() {
   const [loadingGames, setLoadingGames] = useState(true);
   const [gamesAvailable, setGamesAvailable] = useState(false);
   const [showAddGame, setShowAddGame] = useState(false);
+  const [editingGame, setEditingGame] = useState<Game | null>(null);
   const [savingId, setSavingId] = useState<string | null>(null);
   const [startingTailscale, setStartingTailscale] = useState(false);
   const [tailscale, setTailscale] = useState<TailscaleStatus>({
@@ -141,7 +290,7 @@ function App() {
     invoke<SavedGame[]>("load_games")
       .then((saved) => {
         if (!Array.isArray(saved) || saved.some(
-          (game) => !game || typeof game.name !== "string" || typeof game.dataPath !== "string" ||
+          (game) => !game || typeof game.name !== "string" || !hasValidSources(game) ||
             (game.fileId !== undefined && typeof game.fileId !== "string"),
         )) {
           throw new Error("Invalid saved game data");
@@ -269,6 +418,20 @@ function App() {
     setStatus("Game saved.");
   }
 
+  async function saveSources(game: Game, { dataPath, files }: GameSources) {
+    const saved = await invoke<SavedGame>("set_game_sources", {
+      index: game.savedIndex,
+      previous: { name: game.name, fileId: game.fileId, dataPath: game.dataPath, files: game.files },
+      dataPath,
+      files,
+    });
+    setGames((current) => current.map((item) =>
+      item.key === game.key ? { ...item, dataPath: saved.dataPath, files: saved.files } : item,
+    ));
+    setEditingGame(null);
+    setStatus("Files saved.");
+  }
+
   function updateGame(key: string, changes: Partial<Pick<Game, "direction" | "fileId">>) {
     setGames((current) => current.map((game) => game.key === key ? { ...game, ...changes } : game));
   }
@@ -326,10 +489,11 @@ function App() {
       game.fileId.trim(),
       game.direction === "laptop",
     ]);
-    const selectedGames = selected.map(({ name, fileId, dataPath }) => ({
+    const selectedGames = selected.map(({ name, fileId, dataPath, files }) => ({
       name,
       fileId: fileId.trim(),
       dataPath,
+      files,
     }));
     setBusy(true);
     setStatus("Waiting for client selections and syncing...");
@@ -403,7 +567,20 @@ function App() {
                   ) : (
                     <span className="file-id">File ID: {game.fileId}</span>
                   )}
-                  <span className="game-path">{game.dataPath}</span>
+                  {!game.editFileId && (
+                    <button type="button" className="edit-files" onClick={() => setEditingGame(game)} disabled={busy}>
+                      Edit files
+                    </button>
+                  )}
+                  {game.files?.length ? (
+                    <ul className="game-files">
+                      {game.files.map((file) => (
+                        <li key={file.label}><span className="badge">{file.label}</span> {file.path}</li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <span className="game-path">{game.dataPath}</span>
+                  )}
                 </div>
                 <fieldset className="directions" disabled={busy}>
                   <legend>Action for {game.name}</legend>
@@ -441,10 +618,18 @@ function App() {
       </footer>
 
       {showAddGame && (
-        <AddGameDialog
+        <GameDialog
           existingIds={games.map((game) => game.fileId.trim())}
-          onAdd={addGame}
+          onSave={addGame}
           onClose={() => setShowAddGame(false)}
+        />
+      )}
+      {editingGame && (
+        <GameDialog
+          game={editingGame}
+          existingIds={[]}
+          onSave={(sources) => saveSources(editingGame, sources)}
+          onClose={() => setEditingGame(null)}
         />
       )}
     </main>

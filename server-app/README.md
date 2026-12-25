@@ -9,7 +9,7 @@ The server checks Tailscale status without changing it. If disconnected, use
 **Start Tailscale** to connect; on macOS, the button also opens the Tailscale
 app when its service is unavailable. The server does not disconnect Tailscale
 on exit. Starting Tailscale preserves its existing preferences and times out
-after 20 seconds if the CLI does not finish. Set the `TAILSCALE` environment
+after 30 seconds if the CLI does not finish. Set the `TAILSCALE` environment
 variable before launching Syncer if the CLI is not on its `PATH`. Tailscale
 must be installed and authenticated.
 

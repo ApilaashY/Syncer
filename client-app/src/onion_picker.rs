@@ -3,8 +3,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use syncer_client::connection;
-use syncer_client::protocol::{DataKind, PlanItem};
+use syncer_client::connection::{self, PathRequest};
+use syncer_client::protocol::DataKind;
 
 const ROOT: &str = "/mnt/SDCARD";
 const SYSTEM: &str = "/mnt/SDCARD/.tmp_update";
@@ -98,21 +98,31 @@ enum Choice {
     Skip,
 }
 
-pub fn choose(item: &PlanItem) -> io::Result<Option<PathBuf>> {
+pub fn choose(item: &PathRequest) -> io::Result<Option<PathBuf>> {
     choose_with(item, Path::new(ROOT), menu)
 }
 
 fn choose_with(
-    item: &PlanItem,
+    item: &PathRequest,
     root: &Path,
     mut menu: impl FnMut(&str, &[String]) -> io::Result<Option<usize>>,
 ) -> io::Result<Option<PathBuf>> {
-    let labels = vec!["Add file ID".to_string(), "Skip".to_string()];
-    if menu(&format!("Unknown ID: {}", item.file_id), &labels)? != Some(0) {
-        return Ok(None);
+    if item.first {
+        let labels = vec!["Add file ID".to_string(), "Skip".to_string()];
+        if menu(&format!("Unknown ID: {}", item.file_id), &labels)? != Some(0) {
+            return Ok(None);
+        }
     }
     let root = root.to_path_buf();
-    let mut current = root.clone();
+    let mut current = item
+        .start
+        .clone()
+        .filter(|start| start.starts_with(&root) && start.is_dir())
+        .unwrap_or_else(|| root.clone());
+    let prompt = match &item.label {
+        Some(label) => format!("Choose {label} file"),
+        None => "Choose path".to_string(),
+    };
     loop {
         let mut labels = Vec::new();
         let mut choices = Vec::new();
@@ -125,7 +135,7 @@ fn choose_with(
             labels.push("Use this folder".into());
             choices.push(Choice::Select(current.clone()));
         }
-        if !item.client_sends {
+        if !item.client_sends || item.label.is_some() {
             if let Some(name) = &item.name {
                 labels.push(format!("Use here: {name}"));
                 choices.push(Choice::Select(current.join(name)));
@@ -146,7 +156,7 @@ fn choose_with(
         }
         labels.push("Skip".into());
         choices.push(Choice::Skip);
-        let Some(index) = menu(&format!("Choose path: {}", current.display()), &labels)? else {
+        let Some(index) = menu(&format!("{prompt}: {}", current.display()), &labels)? else {
             return Ok(None);
         };
         match choices.swap_remove(index) {
@@ -175,6 +185,7 @@ fn choose_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use syncer_client::protocol::PlanItem;
     use std::collections::VecDeque;
 
     #[test]
@@ -190,6 +201,7 @@ mod tests {
             client_sends: false,
             kind: Some(DataKind::Folder),
             name: Some("new-folder".into()),
+            files: vec![],
         };
         let mut selections = VecDeque::from([
             "Add file ID",
@@ -197,7 +209,7 @@ mod tests {
             "Choose another path",
             "Use here: new-folder",
         ]);
-        let selected = choose_with(&incoming, &root.0, |_, labels| {
+        let selected = choose_with(&PathRequest::from(&incoming), &root.0, |_, labels| {
             let wanted = selections.pop_front().unwrap();
             Ok(labels.iter().position(|label| label == wanted))
         })
@@ -209,15 +221,41 @@ mod tests {
             client_sends: true,
             kind: Some(DataKind::File),
             name: None,
+            files: vec![],
         };
         let mut selections = VecDeque::from(["Add file ID", "sub/", "save.sav"]);
-        let selected = choose_with(&outgoing, &root.0, |_, labels| {
+        let selected = choose_with(&PathRequest::from(&outgoing), &root.0, |_, labels| {
             let wanted = selections.pop_front().unwrap();
             Ok(labels.iter().position(|label| label == wanted))
         })
         .unwrap();
         assert_eq!(selected, Some(source.clone()));
         fs::remove_file(source).unwrap();
+        fs::remove_dir(subfolder).unwrap();
+    }
+
+    #[test]
+    fn set_file_starts_in_suggested_folder_and_may_not_exist() {
+        let root = MenuDir::new().unwrap();
+        let subfolder = root.0.join("states");
+        fs::create_dir(&subfolder).unwrap();
+        let request = PathRequest {
+            file_id: "game".into(),
+            label: Some("png".into()),
+            first: false,
+            client_sends: true,
+            kind: Some(DataKind::File),
+            name: Some("Emerald.state.auto.png".into()),
+            start: Some(subfolder.clone()),
+            taken: vec![],
+        };
+        let selected = choose_with(&request, &root.0, |_, labels| {
+            Ok(labels
+                .iter()
+                .position(|label| label == "Use here: Emerald.state.auto.png"))
+        })
+        .unwrap();
+        assert_eq!(selected, Some(subfolder.join("Emerald.state.auto.png")));
         fs::remove_dir(subfolder).unwrap();
     }
 
@@ -229,9 +267,10 @@ mod tests {
             client_sends: true,
             kind: None,
             name: None,
+            files: vec![],
         };
         assert!(
-            choose_with(&item, &root.0, |_, _| Ok(Some(1)))
+            choose_with(&PathRequest::from(&item), &root.0, |_, _| Ok(Some(1)))
                 .unwrap()
                 .is_none()
         );

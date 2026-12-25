@@ -38,9 +38,10 @@ end-to-end on a Miyoo Mini+.
   start the Tailscale service separately. The text client does not run
   Tailscale commands.
 - A way to build and run a Rust executable compatible with the Miyoo's actual
-  CPU, operating system, ABI, and libraries. Cross-compilation and deployment
-  are not configured in this repository; a desktop build cannot simply be
-  copied to the handheld.
+  CPU, operating system, ABI, and libraries. The repository sets a linker for
+  one ARM target (see [Build for the handheld](#build-for-the-handheld)), but
+  does not include a toolchain or deployment scripts. A desktop build cannot
+  simply be copied to the handheld.
 - Network/firewall and Tailscale access rules that allow the client to reach
   TCP port `7878` on the laptop.
 
@@ -81,6 +82,21 @@ File IDs and paths use JSON configuration:
     { "file_id": "game-save", "store_url": "/path/to/game.sav" },
     { "file_id": "game-folder", "store_url": "/path/to/game-folder" }
   ]
+}
+```
+
+A game that syncs multiple files uses `files` instead of `store_url`. The keys
+are the labels set in the desktop app, and each file can have a different name
+and folder on each device:
+
+```json
+{
+  "file_id": "emerald",
+  "files": {
+    "srm": "/path/to/saves/Emerald.srm",
+    "state.auto": "/path/to/states/Emerald.state.auto",
+    "state.auto.png": "/path/to/states/Emerald.state.auto.png"
+  }
 }
 ```
 
@@ -128,6 +144,14 @@ Existing games without IDs must be assigned one before syncing.
    asks whether to add it and where its local data belongs. Declined IDs are
    skipped; accepted IDs are saved for later.
 
+To sync a save with its save states and screenshots, select **Multiple files**
+when adding a game, or use **Edit files** on an existing one. Each file gets a
+label. The client asks for its own path for each label once, suggesting names
+that match the first file you choose. Listed files that do not exist on the
+sending device are skipped and counted in the result, but at least one must
+exist. Skipped files are left unchanged on the receiving device, so an old save
+state can remain next to a newer save.
+
 On OnionOS, the picker uses the system terminal and selection menu. Navigate
 with the D-pad and A; START cancels. Choose an existing file or folder, or
 for an incoming item choose the suggested name inside the current folder.
@@ -147,9 +171,24 @@ cargo build --bin client
 ```
 
 The resulting `target/debug/client` needs a client config and a compatible
-server. For the handheld, use a suitable cross-toolchain and target, then
-deploy the compatible executable and config using your device's normal app
-installation method.
+server.
+
+### Build for the handheld
+
+[`.cargo/config.toml`](.cargo/config.toml) sets `arm-linux-gnueabihf-gcc` as the
+linker for the `armv7-unknown-linux-gnueabihf` target. Install that
+cross-compiler and make sure it is on your `PATH`, then run from the repository
+root:
+
+```sh
+rustup target add armv7-unknown-linux-gnueabihf
+cargo build --release --bin client --target armv7-unknown-linux-gnueabihf
+```
+
+The executable is written to
+`target/armv7-unknown-linux-gnueabihf/release/client`. The toolchain's glibc
+must be compatible with the version on the handheld. Deploy the executable and
+config using your device's normal app installation method.
 
 ### Test with the text client
 
@@ -181,7 +220,10 @@ not advertised to the desktop.
 This changes the wire protocol: rebuild and update both the client and server
 together. Older versions cannot sync with this version.
 
-For each item, the sender writes a type byte (`0` for file, `1` for folder).
+For each item, the sender writes a type byte (`0` for file, `1` for folder,
+`2` for a set of files). A set is followed by a length-prefixed JSON array of
+the labels being sent, then each file in that order. The receiver stores each
+one at its own path for that label.
 A folder is followed by a length-prefixed JSON array of relative file paths,
 then each file in that order. Each file starts with a length-prefixed JSON
 object with `name`, `chunks`, and `size` (bytes), followed by exactly `size`
@@ -198,12 +240,11 @@ syncer_client = { package = "syncer", path = "../.." }
 ```
 
 The handheld stages incoming files in `tmp-store`; the desktop uses its
-application cache directory. A folder is fully received before any
-of its files are merged into the configured destination; files not included in
-the folder remain untouched. Each completed file is copied to a temporary
+application cache directory. A folder or set of files is fully received before
+any of its files are installed; files that were not sent remain untouched. Each completed file is copied to a temporary
 location next to its destination and renamed into place, allowing `tmp-store`
 to be on a different filesystem. A failure during the merge can leave some
-files updated, so the folder replacement as a whole is not atomic.
+files updated, so replacing a folder or set as a whole is not atomic.
 The transfer protocol does not currently acknowledge successful installation
 to the sender.
 
@@ -213,6 +254,12 @@ to the sender.
   version history, resume, or post-transfer hash
   verification. A success message does not guarantee both ends verified the
   saved file. Keep separate backups.
+- Syncing in the wrong direction can overwrite a newer save. The app does not
+  compare timestamps or make a backup before replacing files.
+- If a saved ID on the client points to a missing file that it should send, or
+  to the wrong type (file or folder), the whole sync fails before any transfer
+  starts. Fix the path in the client's `config.json`, or choose **Do Nothing**
+  for that game.
 - The server listens only on its Tailscale IPv4 address, but the protocol
   itself has no authentication or encryption. Any peer permitted by your
   Tailscale access rules to reach port 7878 can connect; use a trusted tailnet
@@ -225,10 +272,11 @@ to the sender.
 ```sh
 # Client, from the repository root
 cargo check --bin client
-cargo test --lib --test client_text
+cargo test
 
 # Desktop app frontend and Rust backend
 cd server-app
+npm ci
 npm run build
 cargo check --manifest-path src-tauri/Cargo.toml
 cargo test --manifest-path src-tauri/Cargo.toml --lib

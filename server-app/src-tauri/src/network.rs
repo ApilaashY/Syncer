@@ -6,6 +6,7 @@ use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+use syncer_client::transfer::DataSource;
 use tauri::{AppHandle, Emitter};
 
 const PORT: u16 = 7878;
@@ -434,17 +435,46 @@ pub fn finish_connection(app: &AppHandle, state: &ServerState) {
 
 pub fn encode_plan(
     plan: &[(String, bool)],
-    paths: &[(bool, PathBuf)],
+    paths: &[(bool, DataSource)],
 ) -> Result<syncer_client::protocol::GamePlan, String> {
-    use syncer_client::protocol::{DataKind, GamePlan, PlanItem, VERSION};
+    use syncer_client::protocol::{DataKind, GamePlan, PlanFile, PlanItem, VERSION};
+    let file_name = |path: &Path| {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty() && !name.contains('\\'))
+            .map(str::to_owned)
+            .ok_or_else(|| format!("Invalid filename: {}", path.display()))
+    };
     if plan.len() != paths.len() {
         return Err("Game plan does not match the selected paths".into());
     }
     let mut items = Vec::with_capacity(plan.len());
-    for ((id, client_sends), (path_direction, path)) in plan.iter().zip(paths) {
+    for ((id, client_sends), (path_direction, source)) in plan.iter().zip(paths) {
         if client_sends != path_direction {
             return Err("Game plan direction does not match the selected path".into());
         }
+        let path = match source {
+            DataSource::Path(path) => path,
+            DataSource::Files(files) => {
+                let files = files
+                    .iter()
+                    .map(|(label, path)| {
+                        Ok(PlanFile {
+                            label: label.clone(),
+                            name: file_name(path)?,
+                        })
+                    })
+                    .collect::<Result<_, String>>()?;
+                items.push(PlanItem {
+                    file_id: id.clone(),
+                    client_sends: *client_sends,
+                    kind: Some(DataKind::Files),
+                    name: None,
+                    files,
+                });
+                continue;
+            }
+        };
         let kind = match std::fs::symlink_metadata(path) {
             Ok(metadata) if metadata.file_type().is_file() => Some(DataKind::File),
             Ok(metadata) if metadata.file_type().is_dir() => Some(DataKind::Folder),
@@ -460,19 +490,14 @@ pub fn encode_plan(
         let name = if *client_sends {
             None
         } else {
-            Some(
-                path.file_name()
-                    .and_then(|name| name.to_str())
-                    .filter(|name| !name.is_empty() && !name.contains('\\'))
-                    .ok_or_else(|| format!("Invalid filename: {}", path.display()))?
-                    .to_owned(),
-            )
+            Some(file_name(path)?)
         };
         items.push(PlanItem {
             file_id: id.clone(),
             client_sends: *client_sends,
             kind,
             name,
+            files: Vec::new(),
         });
     }
     Ok(GamePlan {
@@ -484,9 +509,9 @@ pub fn encode_plan(
 pub fn transfer(
     stream: &mut TcpStream,
     plan: &syncer_client::protocol::GamePlan,
-    paths: &[(bool, PathBuf)],
+    paths: &[(bool, DataSource)],
     temp_store: &Path,
-) -> Result<usize, String> {
+) -> Result<(usize, usize), String> {
     use syncer_client::protocol::{self, PlanResponse};
     stream.set_nonblocking(false).map_err(|e| e.to_string())?;
     stream
@@ -506,19 +531,20 @@ pub fn transfer(
         return Err("Invalid game plan response".into());
     }
     let mut count = 0;
-    for ((client_sends, path), accepted) in paths.iter().zip(response.accepted) {
+    let mut missing = 0;
+    for (((client_sends, source), accepted), item) in paths.iter().zip(response.accepted).zip(&plan.items) {
         if !accepted {
             continue;
         }
-        if *client_sends {
-            syncer_client::transfer::receive_data(stream, path, temp_store)
+        missing += if *client_sends {
+            source.receive(stream, temp_store)
         } else {
-            syncer_client::transfer::send_data(stream, path)
+            source.send(stream)
         }
-        .map_err(|e| format!("Transfer for {} failed: {e}", path.display()))?;
+        .map_err(|e| format!("Transfer for {} failed: {e}", item.file_id))?;
         count += 1;
     }
-    Ok(count)
+    Ok((count, missing))
 }
 
 #[cfg(test)]
@@ -651,6 +677,9 @@ exit 1
         let client_receive = dir.0.join("client-receive");
         fs::write(&server_send, vec![7; 5000]).unwrap();
         fs::write(&client_send, b"client save").unwrap();
+        let server_set = dir.0.join("server-set");
+        fs::write(dir.0.join("Emerald.srm"), b"srm").unwrap();
+        fs::write(dir.0.join("Emerald.state"), b"state").unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let temp = dir.0.join("server-temp");
@@ -660,11 +689,20 @@ exit 1
                 ("upload".into(), true),
                 ("download".into(), false),
                 ("skip".into(), true),
+                ("set".into(), true),
             ];
             let paths = vec![
-                (true, server_receive.clone()),
-                (false, server_send),
-                (true, temp.join("skipped")),
+                (true, DataSource::Path(server_receive.clone())),
+                (false, DataSource::Path(server_send)),
+                (true, DataSource::Path(temp.join("skipped"))),
+                (
+                    true,
+                    DataSource::Files(vec![
+                        ("srm".into(), server_set.join("Game.srm")),
+                        ("state".into(), server_set.join("Game.state")),
+                        ("png".into(), server_set.join("Game.state.png")),
+                    ]),
+                ),
             ];
             assert_eq!(
                 transfer(
@@ -674,9 +712,12 @@ exit 1
                     &temp
                 )
                 .unwrap(),
-                2
+                (3, 1)
             );
             assert_eq!(fs::read(server_receive).unwrap(), b"client save");
+            assert_eq!(fs::read(server_set.join("Game.srm")).unwrap(), b"srm");
+            assert_eq!(fs::read(server_set.join("Game.state")).unwrap(), b"state");
+            assert!(!server_set.join("Game.state.png").exists());
         });
         let mut client = TcpStream::connect(addr).unwrap();
         let config_path = dir.0.join("config.json");
@@ -697,17 +738,25 @@ exit 1
                     "upload" => Some(client_send.clone()),
                     "download" => Some(client_receive.clone()),
                     "skip" => None,
+                    "set" => {
+                        let label = item.label.as_deref().unwrap();
+                        let suffix = if label == "png" { "state.png" } else { label };
+                        Some(dir.0.join(format!("Emerald.{suffix}")))
+                    }
                     _ => panic!("unexpected ID"),
                 })
             })
             .unwrap();
-        assert_eq!(result, "Synced 2 item(s); skipped 1");
+        assert_eq!(
+            result,
+            "Synced 3 item(s); skipped 1; 1 listed file(s) did not exist on the sender"
+        );
         server.join().unwrap();
         assert_eq!(fs::read(client_receive).unwrap(), vec![7; 5000]);
         let saved: serde_json::Value =
             serde_json::from_slice(&fs::read(config_path).unwrap()).unwrap();
         assert_eq!(saved["target-ip"], "preserved");
-        assert_eq!(saved["saves"].as_array().unwrap().len(), 2);
+        assert_eq!(saved["saves"].as_array().unwrap().len(), 3);
     }
 
     #[test]
@@ -719,7 +768,7 @@ exit 1
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let plan = vec![("skipped".into(), true)];
-            let paths = vec![(true, PathBuf::from("unused"))];
+            let paths = vec![(true, DataSource::Path(PathBuf::from("unused")))];
             transfer(
                 &mut stream,
                 &encode_plan(&plan, &paths).unwrap(),
@@ -738,7 +787,7 @@ exit 1
             },
         )
         .unwrap();
-        assert_eq!(server.join().unwrap().unwrap(), 0);
+        assert_eq!(server.join().unwrap().unwrap(), (0, 0));
     }
 
     #[test]
@@ -753,7 +802,7 @@ exit 1
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let plan = vec![("game".into(), false)];
-            let paths = vec![(false, source)];
+            let paths = vec![(false, DataSource::Path(source))];
             transfer(
                 &mut stream,
                 &encode_plan(&plan, &paths).unwrap(),

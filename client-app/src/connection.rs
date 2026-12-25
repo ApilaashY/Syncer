@@ -1,5 +1,5 @@
 use crate::protocol::{self, DataKind, GamePlan, PlanItem, PlanResponse};
-use crate::transfer;
+use crate::transfer::{self, DataSource};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
@@ -24,10 +24,15 @@ pub struct ClientConfig {
     extra: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct Save {
     file_id: String,
-    store_url: String,
+    /// Path used when the server syncs this ID as a single file or folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    store_url: Option<String>,
+    /// Path of each label when the server syncs this ID as a set of files.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    files: BTreeMap<String, String>,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_json::Value>,
 }
@@ -67,7 +72,12 @@ impl ClientConfig {
         }
         let mut ids = HashSet::new();
         for save in &self.saves {
-            if save.file_id.is_empty() || save.store_url.is_empty() || !ids.insert(&save.file_id) {
+            if save.file_id.is_empty()
+                || (save.store_url.is_none() && save.files.is_empty())
+                || save.store_url.as_ref().is_some_and(String::is_empty)
+                || save.files.iter().any(|(k, v)| k.is_empty() || v.is_empty())
+                || !ids.insert(&save.file_id)
+            {
                 return Err(invalid(
                     "File IDs must be unique and paths must be nonempty",
                 ));
@@ -76,20 +86,51 @@ impl ClientConfig {
         Ok(())
     }
 
-    fn add_mapping(&mut self, config_path: &Path, file_id: &str, path: &Path) -> io::Result<()> {
-        let path = path
-            .to_str()
-            .ok_or_else(|| invalid("Path must be valid UTF-8"))?;
-        self.saves.push(Save {
-            file_id: file_id.to_string(),
-            store_url: path.to_string(),
-            extra: BTreeMap::new(),
-        });
-        if let Err(error) = self.save(config_path) {
-            self.saves.pop();
-            return Err(error);
+    fn find(&self, file_id: &str) -> Option<&Save> {
+        self.saves.iter().find(|save| save.file_id == file_id)
+    }
+
+    fn set_mapping(
+        &mut self,
+        config_path: &Path,
+        file_id: &str,
+        source: &DataSource,
+    ) -> io::Result<()> {
+        let text = |path: &Path| {
+            path.to_str()
+                .map(str::to_owned)
+                .ok_or_else(|| invalid("Path must be valid UTF-8"))
+        };
+        let previous = self.saves.clone();
+        let index = match self.saves.iter().position(|save| save.file_id == file_id) {
+            Some(index) => index,
+            None => {
+                self.saves.push(Save {
+                    file_id: file_id.to_string(),
+                    store_url: None,
+                    files: BTreeMap::new(),
+                    extra: BTreeMap::new(),
+                });
+                self.saves.len() - 1
+            }
+        };
+        let result = (|| {
+            let save = &mut self.saves[index];
+            match source {
+                DataSource::Path(path) => save.store_url = Some(text(path)?),
+                DataSource::Files(files) => {
+                    save.files = files
+                        .iter()
+                        .map(|(label, path)| Ok((label.clone(), text(path)?)))
+                        .collect::<io::Result<_>>()?;
+                }
+            }
+            self.save(config_path)
+        })();
+        if result.is_err() {
+            self.saves = previous;
         }
-        Ok(())
+        result
     }
 
     fn save(&self, path: &Path) -> io::Result<()> {
@@ -166,10 +207,48 @@ pub fn connect(target: &str) -> Result<TcpStream, String> {
     Ok(stream)
 }
 
-pub fn validate_mapping(item: &PlanItem, path: &Path) -> io::Result<()> {
+/// A path the user must choose for a whole item, or for one file of a set.
+#[derive(Clone, Debug)]
+pub struct PathRequest {
+    pub file_id: String,
+    /// Label of the file when the item is a set of files.
+    pub label: Option<String>,
+    /// False once the user has agreed to add this item.
+    pub first: bool,
+    pub client_sends: bool,
+    pub kind: Option<DataKind>,
+    /// Suggested file or folder name.
+    pub name: Option<String>,
+    /// Suggested folder to start browsing in.
+    pub start: Option<PathBuf>,
+    /// Paths already used by other files in the set.
+    pub taken: Vec<PathBuf>,
+}
+
+impl From<&PlanItem> for PathRequest {
+    fn from(item: &PlanItem) -> Self {
+        Self {
+            file_id: item.file_id.clone(),
+            label: None,
+            first: true,
+            client_sends: item.client_sends,
+            kind: item.kind,
+            name: item.name.clone(),
+            start: None,
+            taken: Vec::new(),
+        }
+    }
+}
+
+pub fn validate_mapping(request: &PathRequest, path: &Path) -> io::Result<()> {
     if path.as_os_str().is_empty() {
         return Err(invalid("Path cannot be empty"));
     }
+    if request.taken.iter().any(|taken| taken == path) {
+        return Err(invalid("Path is already used by another file in this game"));
+    }
+    // Files in a set are optional, so an auto save may not exist yet.
+    let may_be_missing = !request.client_sends || request.label.is_some();
     let kind = match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_file() => Some(DataKind::File),
         Ok(metadata) if metadata.file_type().is_dir() => Some(DataKind::Folder),
@@ -178,10 +257,10 @@ pub fn validate_mapping(item: &PlanItem, path: &Path) -> io::Result<()> {
                 "Path must be a regular file or directory, not a symlink",
             ));
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound && !item.client_sends => None,
+        Err(error) if error.kind() == io::ErrorKind::NotFound && may_be_missing => None,
         Err(error) => return Err(error),
     };
-    if let (Some(expected), Some(actual)) = (item.kind, kind) {
+    if let (Some(expected), Some(actual)) = (request.kind, kind) {
         if expected != actual {
             return Err(invalid(
                 "File or folder type does not match the other device",
@@ -191,11 +270,112 @@ pub fn validate_mapping(item: &PlanItem, path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn validate_name(name: &str) -> io::Result<()> {
+    let mut components = Path::new(name).components();
+    if name.contains(['/', '\\'])
+        || !matches!(components.next(), Some(Component::Normal(_)))
+        || components.next().is_some()
+    {
+        return Err(invalid("Invalid suggested name"));
+    }
+    Ok(())
+}
+
+/// Apply this device's naming to `name`. For example, if `Game.srm` is known here
+/// as `Emerald.srm`, then `Game.state.auto` becomes `Emerald.state.auto`.
+fn suggest_name(known: &[(String, String)], name: &str) -> String {
+    for (server, client) in known {
+        for (index, _) in server.match_indices('.') {
+            let (stem, suffix) = server.split_at(index);
+            let Some(client_stem) = client.strip_suffix(suffix) else {
+                continue;
+            };
+            if !stem.is_empty() && !client_stem.is_empty() {
+                if let Some(rest) = name.strip_prefix(stem).filter(|r| r.starts_with('.')) {
+                    return format!("{client_stem}{rest}");
+                }
+            }
+            break;
+        }
+    }
+    name.to_string()
+}
+
+/// Find this device's path for each file in a set, asking for any that are unknown.
+/// Returns the paths and whether they need saving, or `None` if the user skips the set.
+fn resolve_files(
+    item: &PlanItem,
+    save: Option<&Save>,
+    choose: &mut impl FnMut(&PathRequest) -> io::Result<Option<PathBuf>>,
+) -> io::Result<Option<(DataSource, bool)>> {
+    let file_name = |path: &Path| Some(path.file_name()?.to_str()?.to_owned());
+    let mut request = PathRequest {
+        kind: Some(DataKind::File),
+        ..PathRequest::from(item)
+    };
+    let mut paths: Vec<Option<PathBuf>> = Vec::with_capacity(item.files.len());
+    let mut known = Vec::new();
+    for file in &item.files {
+        let path = save
+            .and_then(|save| save.files.get(&file.label))
+            .map(PathBuf::from);
+        if let Some(path) = &path {
+            request.label = Some(file.label.clone());
+            validate_mapping(&request, path)?;
+            request.taken.push(path.clone());
+            request.start = path.parent().map(Path::to_path_buf);
+            known.extend(file_name(path).map(|name| (file.name.clone(), name)));
+        }
+        paths.push(path);
+    }
+    // A game that used to sync as one file still tells us its folder and name.
+    if let Some(path) = save.and_then(|save| save.store_url.as_ref()).map(Path::new) {
+        if request.start.is_none() {
+            request.start = path.parent().map(Path::to_path_buf);
+        }
+        if let Some(name) = file_name(path) {
+            known.extend(item.files.iter().map(|f| (f.name.clone(), name.clone())));
+        }
+    }
+    let mut changed = false;
+    for (file, slot) in item.files.iter().zip(&mut paths) {
+        if slot.is_some() {
+            continue;
+        }
+        request.label = Some(file.label.clone());
+        request.name = Some(suggest_name(&known, &file.name));
+        let Some(path) = choose(&request)? else {
+            return Ok(None);
+        };
+        validate_mapping(&request, &path)?;
+        request.first = false;
+        request.taken.push(path.clone());
+        request.start = path.parent().map(Path::to_path_buf);
+        // Prefer the name the user just chose over older mappings.
+        if let Some(name) = file_name(&path) {
+            known.insert(0, (file.name.clone(), name));
+        }
+        *slot = Some(path);
+        changed = true;
+    }
+    let files: Vec<_> = item
+        .files
+        .iter()
+        .map(|file| file.label.clone())
+        .zip(paths.into_iter().flatten())
+        .collect();
+    if item.client_sends {
+        transfer::existing_files(&files)
+            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", item.file_id)))?;
+    }
+    Ok(Some((DataSource::Files(files), changed)))
+}
+
 pub fn sync(
     stream: &mut TcpStream,
     config_path: &Path,
     config: &mut ClientConfig,
-    mut choose: impl FnMut(&PlanItem) -> io::Result<Option<PathBuf>>,
+    mut choose: impl FnMut(&PathRequest) -> io::Result<Option<PathBuf>>,
 ) -> io::Result<String> {
     let timeout = stream.read_timeout()?;
     stream.set_read_timeout(None)?;
@@ -211,42 +391,53 @@ pub fn sync(
         if item.file_id.is_empty() || !ids.insert(&item.file_id) {
             return Err(invalid("Game plan contains invalid or duplicate IDs"));
         }
-        if !item.client_sends && (item.kind.is_none() || item.name.is_none()) {
+        if (item.kind == Some(DataKind::Files)) == item.files.is_empty() {
+            return Err(invalid("Game plan contains an invalid set of files"));
+        }
+        let mut labels = HashSet::new();
+        for file in &item.files {
+            if file.label.is_empty() || !labels.insert(&file.label) {
+                return Err(invalid("Game plan contains invalid or duplicate labels"));
+            }
+            validate_name(&file.name)?;
+        }
+        if !item.client_sends
+            && item.files.is_empty()
+            && (item.kind.is_none() || item.name.is_none())
+        {
             return Err(invalid("Incoming item is missing its type or name"));
         }
         if let Some(name) = &item.name {
-            let mut components = Path::new(name).components();
-            if name.contains(['/', '\\'])
-                || !matches!(components.next(), Some(Component::Normal(_)))
-                || components.next().is_some()
-            {
-                return Err(invalid("Invalid suggested name"));
-            }
+            validate_name(name)?;
         }
     }
 
     let mut paths = Vec::with_capacity(game_plan.items.len());
     for item in &game_plan.items {
-        let path = match config
-            .saves
-            .iter()
-            .find(|save| save.file_id == item.file_id)
-        {
-            Some(save) => {
-                let path = PathBuf::from(&save.store_url);
-                validate_mapping(item, &path)?;
-                Some(path)
-            }
-            None => {
-                let path = choose(item)?;
-                if let Some(path) = &path {
-                    validate_mapping(item, path)?;
-                    config.add_mapping(config_path, &item.file_id, path)?;
+        let save = config.find(&item.file_id);
+        let resolved = if item.files.is_empty() {
+            let request = PathRequest::from(item);
+            match save.and_then(|save| save.store_url.as_ref()) {
+                Some(path) => {
+                    let path = PathBuf::from(path);
+                    validate_mapping(&request, &path)?;
+                    Some((DataSource::Path(path), false))
                 }
-                path
+                None => match choose(&request)? {
+                    Some(path) => {
+                        validate_mapping(&request, &path)?;
+                        Some((DataSource::Path(path), true))
+                    }
+                    None => None,
+                },
             }
+        } else {
+            resolve_files(item, save, &mut choose)?
         };
-        paths.push(path);
+        if let Some((source, true)) = &resolved {
+            config.set_mapping(config_path, &item.file_id, source)?;
+        }
+        paths.push(resolved.map(|(source, _)| source));
     }
     let accepted: Vec<bool> = paths.iter().map(Option::is_some).collect();
     protocol::write_frame(
@@ -257,18 +448,20 @@ pub fn sync(
         },
     )?;
     let mut count = 0;
+    let mut missing = 0;
     for (item, path) in game_plan.items.iter().zip(paths) {
         if let Some(path) = path {
-            if item.client_sends {
-                transfer::send_data(stream, &path)?;
+            missing += if item.client_sends {
+                path.send(stream)?
             } else {
-                transfer::receive_data(stream, &path, Path::new(&config.tmp_store))?;
-            }
+                path.receive(stream, Path::new(&config.tmp_store))?
+            };
             count += 1;
         }
     }
-    Ok(format!(
-        "Synced {count} item(s); skipped {}",
-        game_plan.items.len() - count
+    Ok(transfer::summary(
+        count,
+        game_plan.items.len() - count,
+        missing,
     ))
 }

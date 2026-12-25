@@ -1,8 +1,8 @@
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use syncer_client::connection::{self, ClientConfig};
-use syncer_client::protocol::{DataKind, PlanItem};
+use syncer_client::connection::{self, ClientConfig, PathRequest};
+use syncer_client::protocol::DataKind;
 
 fn input(prompt: &str) -> io::Result<String> {
     print!("{prompt}");
@@ -24,18 +24,26 @@ fn confirm(prompt: &str) -> io::Result<bool> {
     }
 }
 
-fn choose_mapping(item: &PlanItem) -> io::Result<Option<PathBuf>> {
-    println!("\nUnknown file ID: {}", item.file_id);
-    if !confirm("Add this ID? [y/N] ")? {
-        return Ok(None);
+fn choose_mapping(item: &PathRequest) -> io::Result<Option<PathBuf>> {
+    if item.first {
+        println!("\nUnknown file ID: {}", item.file_id);
+        if !confirm("Add this ID? [y/N] ")? {
+            return Ok(None);
+        }
     }
-    if item.client_sends {
+    if let Some(label) = &item.label {
+        println!("\nChoose the local path for the \"{label}\" file. It does not need to exist yet.");
+        if let Some(name) = &item.name {
+            let suggested = item.start.clone().unwrap_or_default().join(name);
+            println!("Suggested path: {}", suggested.display());
+        }
+    } else if item.client_sends {
         println!("Select the existing local file or folder to send.");
     } else {
         let kind = match item.kind {
             Some(DataKind::File) => "file",
             Some(DataKind::Folder) => "folder",
-            None => "item",
+            Some(DataKind::Files) | None => "item",
         };
         println!("Choose the exact local destination for the incoming {kind}.");
         if let Some(name) = &item.name {

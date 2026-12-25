@@ -5,9 +5,9 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
-use syncer_client::connection::{self, ClientConfig};
-use syncer_client::protocol::{self, DataKind, GamePlan, PlanItem, PlanResponse};
-use syncer_client::transfer;
+use syncer_client::connection::{self, ClientConfig, PathRequest};
+use syncer_client::protocol::{self, DataKind, GamePlan, PlanFile, PlanItem, PlanResponse};
+use syncer_client::transfer::{self, DataSource};
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
 
@@ -242,12 +242,14 @@ fn prompts_for_unknown_ids_and_persists_accepted_mapping() {
                         client_sends: false,
                         kind: Some(DataKind::File),
                         name: Some("source.sav".into()),
+                        files: vec![],
                     },
                     PlanItem {
                         file_id: "skip-id".into(),
                         client_sends: true,
                         kind: None,
                         name: None,
+                        files: vec![],
                     },
                 ],
             };
@@ -359,6 +361,7 @@ fn rejects_unsafe_suggested_name_before_prompt_or_transfer() {
                     client_sends: false,
                     kind: Some(DataKind::File),
                     name: Some("../escape".into()),
+                    files: vec![],
                 }],
             },
         )
@@ -413,12 +416,13 @@ fn mapping_requires_existing_source_and_matching_destination_type() {
     let dir = TestDir::new();
     let existing = dir.0.join("folder");
     fs::create_dir(&existing).unwrap();
-    let mut item = PlanItem {
+    let mut item = PathRequest::from(&PlanItem {
         file_id: "x".into(),
         client_sends: true,
         kind: Some(DataKind::File),
         name: None,
-    };
+        files: vec![],
+    });
     assert!(connection::validate_mapping(&item, &existing).is_err());
     assert!(connection::validate_mapping(&item, &dir.0.join("missing")).is_err());
     item.client_sends = false;
@@ -439,4 +443,128 @@ fn rejects_oversized_manifest_before_reading_it() {
     )
     .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::InvalidData);
+}
+
+#[test]
+fn file_set_installs_together_and_reports_missing_files() {
+    let dir = TestDir::new();
+    let set = |folder: &str, stem: &str| {
+        DataSource::Files(
+            ["srm", "state.auto", "state.auto.png"]
+                .map(|label| {
+                    let path = dir.0.join(folder).join(format!("{stem}.{label}"));
+                    (label.to_string(), path)
+                })
+                .to_vec(),
+        )
+    };
+    let source = set("laptop", "Game");
+    let target = set("miyoo", "Emerald");
+    let temp = dir.0.join("temp");
+    fs::create_dir(dir.0.join("laptop")).unwrap();
+    assert!(source.send(&mut Vec::new()).is_err());
+
+    fs::write(dir.0.join("laptop/Game.srm"), b"save").unwrap();
+    fs::write(dir.0.join("laptop/Game.state.auto"), vec![9; 5000]).unwrap();
+    let mut bytes = Vec::new();
+    assert_eq!(source.send(&mut bytes).unwrap(), 1);
+
+    // A truncated transfer must not install the files that did arrive.
+    let truncated = bytes[..bytes.len() - 1].to_vec();
+    assert!(target.receive(&mut Cursor::new(truncated), &temp).is_err());
+    assert!(!dir.0.join("miyoo").exists());
+
+    assert_eq!(target.receive(&mut Cursor::new(&bytes), &temp).unwrap(), 1);
+    assert_eq!(fs::read(dir.0.join("miyoo/Emerald.srm")).unwrap(), b"save");
+    assert_eq!(
+        fs::read(dir.0.join("miyoo/Emerald.state.auto")).unwrap(),
+        vec![9; 5000]
+    );
+    assert!(!dir.0.join("miyoo/Emerald.state.auto.png").exists());
+
+    let other = DataSource::Files(vec![("srm".into(), dir.0.join("other.srm"))]);
+    assert!(other.receive(&mut Cursor::new(&bytes), &temp).is_err());
+    assert!(!dir.0.join("other.srm").exists());
+}
+
+#[test]
+fn converts_single_file_mapping_to_a_set_with_matching_names() {
+    let dir = TestDir::new();
+    let path = dir.0.join("config.json");
+    let old = dir.0.join("Emerald.srm");
+    fs::write(
+        &path,
+        serde_json::json!({
+            "tmp-store": dir.0.join("temp"),
+            "saves": [{"file_id": "game", "store_url": old}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    for prompts in [2, 0] {
+        let mut config = ClientConfig::load(&path).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let source = dir.0.join("Game.srm");
+        fs::write(&source, b"save").unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let file = |label: &str| PlanFile {
+                label: label.into(),
+                name: format!("Game.{label}"),
+            };
+            let item = PlanItem {
+                file_id: "game".into(),
+                client_sends: false,
+                kind: Some(DataKind::Files),
+                name: None,
+                files: vec![file("srm"), file("state.auto")],
+            };
+            let plan = GamePlan {
+                version: protocol::VERSION,
+                items: vec![item],
+            };
+            protocol::write_frame(&mut stream, &plan).unwrap();
+            let response: PlanResponse = protocol::read_frame(&mut stream).unwrap();
+            assert_eq!(response.accepted, [true]);
+            DataSource::Files(vec![("srm".into(), source)])
+                .send(&mut stream)
+                .unwrap();
+        });
+        let mut stream = std::net::TcpStream::connect(address).unwrap();
+        let mut names = Vec::new();
+        let result = connection::sync(&mut stream, &path, &mut config, |request| {
+            assert_eq!(request.first, names.is_empty());
+            let selected = request
+                .start
+                .as_ref()
+                .unwrap()
+                .join(request.name.as_ref().unwrap());
+            names.push(request.name.clone().unwrap());
+            Ok(Some(selected))
+        })
+        .unwrap();
+        server.join().unwrap();
+        assert_eq!(names, ["Emerald.srm", "Emerald.state.auto"][..prompts]);
+        assert!(result.contains("1 listed file(s) did not exist"));
+        assert_eq!(fs::read(&old).unwrap(), b"save");
+    }
+}
+
+#[test]
+fn set_files_cannot_share_a_path() {
+    let dir = TestDir::new();
+    let path = dir.0.join("Game.srm");
+    let request = PathRequest {
+        file_id: "game".into(),
+        label: Some("state".into()),
+        first: false,
+        client_sends: true,
+        kind: Some(DataKind::File),
+        name: None,
+        start: None,
+        taken: vec![path.clone()],
+    };
+    assert!(connection::validate_mapping(&request, &path).is_err());
+    assert!(connection::validate_mapping(&request, &dir.0.join("Game.state")).is_ok());
 }

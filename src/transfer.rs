@@ -220,18 +220,22 @@ fn receive_to_staging(
     output.flush()
 }
 
-fn install_file(staged: &Path, destination: &Path) -> io::Result<()> {
+fn check_destination(destination: &Path) -> io::Result<()> {
     match fs::symlink_metadata(destination) {
         Ok(metadata) if !metadata.file_type().is_file() => {
-            return Err(invalid(format!(
+            Err(invalid(format!(
                 "Destination is not a regular file: {}",
                 destination.display()
-            )));
+            )))
         }
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
     }
+}
+
+fn install_file(staged: &Path, destination: &Path) -> io::Result<()> {
+    check_destination(destination)?;
     let parent = destination
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -335,4 +339,110 @@ pub fn receive_folder(
         install_file(&staging.0.join(&path), &target)?;
     }
     Ok(())
+}
+
+/// Local data for one game: a single file or folder, or a set of labelled files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DataSource {
+    Path(PathBuf),
+    Files(Vec<(String, PathBuf)>),
+}
+
+impl DataSource {
+    /// Send the data, returning how many listed files do not exist here.
+    pub fn send(&self, writer: &mut impl Write) -> io::Result<usize> {
+        match self {
+            Self::Path(path) => send_data(writer, path).map(|()| 0),
+            Self::Files(files) => send_files(writer, files),
+        }
+    }
+
+    /// Receive the data, returning how many listed files the sender did not have.
+    pub fn receive(&self, reader: &mut impl Read, temp_store: &Path) -> io::Result<usize> {
+        match self {
+            Self::Path(path) => receive_data(reader, path, temp_store).map(|()| 0),
+            Self::Files(files) => receive_files(reader, files, temp_store),
+        }
+    }
+}
+
+pub fn summary(count: usize, skipped: usize, missing: usize) -> String {
+    let mut message = format!("Synced {count} item(s); skipped {skipped}");
+    if missing > 0 {
+        message.push_str(&format!(
+            "; {missing} listed file(s) did not exist on the sender"
+        ));
+    }
+    message
+}
+
+/// Return the listed files that exist. Fails if none do, or if any is not a regular file.
+pub fn existing_files(files: &[(String, PathBuf)]) -> io::Result<Vec<&(String, PathBuf)>> {
+    let mut existing = Vec::with_capacity(files.len());
+    for file in files {
+        match check_regular_file(&file.1) {
+            Ok(()) => existing.push(file),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    if existing.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "None of the listed files exist",
+        ));
+    }
+    Ok(existing)
+}
+
+/// Send a type marker and the labels of the files that exist, then each file.
+fn send_files(writer: &mut impl Write, files: &[(String, PathBuf)]) -> io::Result<usize> {
+    let existing = existing_files(files)?;
+    writer.write_all(&[2])?;
+    let labels: Vec<&str> = existing.iter().map(|(label, _)| label.as_str()).collect();
+    write_header(writer, &labels)?;
+    for (_, path) in &existing {
+        send_file(writer, path)?;
+    }
+    writer.flush()?;
+    Ok(files.len() - existing.len())
+}
+
+/// Stage every file before installing any, using this device's path for each label.
+fn receive_files(
+    reader: &mut impl Read,
+    files: &[(String, PathBuf)],
+    temp_store: &Path,
+) -> io::Result<usize> {
+    let mut kind = [0];
+    reader.read_exact(&mut kind)?;
+    if kind[0] != 2 {
+        return Err(invalid("Expected a set of files"));
+    }
+    let labels: Vec<String> = read_header(reader)?;
+    let mut seen = HashSet::new();
+    let mut destinations = Vec::with_capacity(labels.len());
+    for label in &labels {
+        let (_, path) = files
+            .iter()
+            .find(|(known, _)| known == label)
+            .ok_or_else(|| invalid(format!("Unexpected file label: {label}")))?;
+        if !seen.insert(label) {
+            return Err(invalid(format!("Duplicate file label: {label}")));
+        }
+        check_destination(path)?;
+        destinations.push(path);
+    }
+    if destinations.is_empty() {
+        return Err(invalid("Sender did not provide any files"));
+    }
+    let staging = StagingDir::new(temp_store)?;
+    let staged = |index: usize| staging.0.join(index.to_string());
+    for index in 0..destinations.len() {
+        receive_to_staging(reader, &staged(index), None)?;
+    }
+    for (index, destination) in destinations.iter().enumerate() {
+        install_file(&staged(index), destination)?;
+    }
+    Ok(files.len() - destinations.len())
 }

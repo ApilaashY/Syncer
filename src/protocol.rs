@@ -2,13 +2,22 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::io::{self, Read, Write};
 
 const MAX_FRAME_SIZE: usize = 1024 * 1024;
-pub const VERSION: u8 = 2;
+pub const VERSION: u8 = 3;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum DataKind {
     File,
     Folder,
+    /// Several labelled files, each mapped to its own path on each device.
+    Files,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct PlanFile {
+    pub label: String,
+    /// File name on the server, used to suggest a name on the client.
+    pub name: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -17,6 +26,9 @@ pub struct PlanItem {
     pub client_sends: bool,
     pub kind: Option<DataKind>,
     pub name: Option<String>,
+    /// Nonempty only when `kind` is `Files`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<PlanFile>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
