@@ -134,7 +134,9 @@ The desktop UI loads the existing game list from `games.json` in Tauri's
 app-data directory (`com.syncer.server`; on macOS, typically
 `~/Library/Application Support/com.syncer.server/games.json`). New games,
 paths and file IDs are saved there; transfer selections reset on restart.
-Existing games without IDs must be assigned one before syncing.
+Existing games without IDs must be assigned one before syncing. **Delete** removes
+a game from this list only. Its save files, backups, and the handheld's saved
+locations are kept.
 
 ## Run a sync
 

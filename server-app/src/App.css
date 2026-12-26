@@ -54,6 +54,17 @@ button.primary:hover:not(:disabled) {
   background: #304bbc;
 }
 
+button.danger {
+  color: white;
+  border-color: #b4232f;
+  background: #b4232f;
+}
+
+button.danger:hover:not(:disabled) {
+  border-color: #931a25;
+  background: #931a25;
+}
+
 input:not([type="radio"], [type="checkbox"]) {
   min-width: 0;
   width: 100%;
@@ -186,7 +197,7 @@ h2 {
   overflow-wrap: anywhere;
 }
 
-.edit-files {
+.game-action {
   padding: 0.15rem 0.6rem;
   font-size: 0.85rem;
 }

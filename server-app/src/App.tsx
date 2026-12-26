@@ -117,6 +117,57 @@ function ConflictDialog({ conflicts, games, onAnswer }: ConflictDialogProps) {
   );
 }
 
+interface DeleteDialogProps {
+  game: Game;
+  onDelete: () => Promise<void>;
+  onClose: () => void;
+}
+
+function DeleteDialog({ game, onDelete, onClose }: DeleteDialogProps) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const [error, setError] = useState("");
+  const [deleting, setDeleting] = useState(false);
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (dialog && !dialog.open) dialog.showModal();
+  }, []);
+
+  async function confirm() {
+    setDeleting(true);
+    setError("");
+    try {
+      await onDelete();
+    } catch (e) {
+      setError(`Could not delete game: ${e}`);
+      setDeleting(false);
+    }
+  }
+
+  return (
+    <dialog
+      ref={dialogRef}
+      className="game-dialog"
+      aria-labelledby="delete-title"
+      onCancel={(event) => {
+        event.preventDefault();
+        if (!deleting) onClose();
+      }}
+    >
+      <h2 id="delete-title">Delete {game.name}?</h2>
+      {!game.editFileId && <p className="hint">File ID: {game.fileId}</p>}
+      <p>This only removes the game from Syncer. Its save files and backups are kept on both devices.</p>
+      {error && <p className="error" role="alert">{error}</p>}
+      <div className="dialog-actions">
+        <button type="button" onClick={onClose} disabled={deleting} autoFocus>Cancel</button>
+        <button type="button" className="danger" onClick={confirm} disabled={deleting}>
+          {deleting ? "Deleting..." : "Delete game"}
+        </button>
+      </div>
+    </dialog>
+  );
+}
+
 function hasValidSources(game: SavedGame) {
   return typeof game.dataPath === "string" && (game.files === undefined || (Array.isArray(game.files) &&
     game.files.every((file) => file && typeof file.label === "string" && typeof file.path === "string")));
@@ -344,6 +395,8 @@ function App() {
   const [gamesAvailable, setGamesAvailable] = useState(false);
   const [showAddGame, setShowAddGame] = useState(false);
   const [editingGame, setEditingGame] = useState<Game | null>(null);
+  const [deletingGame, setDeletingGame] = useState<Game | null>(null);
+  const nextGameKey = useRef(0);
   const [conflicts, setConflicts] = useState<Conflict[]>([]);
   const [savingId, setSavingId] = useState<string | null>(null);
   const [startingTailscale, setStartingTailscale] = useState(false);
@@ -513,9 +566,10 @@ function App() {
 
   async function addGame(game: SavedGame & { fileId: string }) {
     const saved = await invoke<SavedGame & { fileId: string }>("add_game", { game });
+    const key = `added-${nextGameKey.current++}`;
     setGames((current) => [...current, {
       ...saved,
-      key: `saved-${current.length}`,
+      key,
       savedIndex: current.length,
       editFileId: false,
       direction: "none",
@@ -536,6 +590,24 @@ function App() {
     ));
     setEditingGame(null);
     setStatus("Files saved.");
+  }
+
+  async function deleteGame(game: Game) {
+    await invoke("delete_game", {
+      index: game.savedIndex,
+      // An ID that is still being entered has not been saved.
+      previous: {
+        name: game.name,
+        fileId: game.editFileId ? "" : game.fileId,
+        dataPath: game.dataPath,
+        files: game.files,
+      },
+    });
+    setGames((current) => current
+      .filter((item) => item.key !== game.key)
+      .map((item) => item.savedIndex > game.savedIndex ? { ...item, savedIndex: item.savedIndex - 1 } : item));
+    setDeletingGame(null);
+    setStatus(`${game.name} deleted. Its save files were kept.`);
   }
 
   function updateGame(key: string, changes: Partial<Pick<Game, "direction" | "fileId">>) {
@@ -677,10 +749,19 @@ function App() {
                     <span className="file-id">File ID: {game.fileId}</span>
                   )}
                   {!game.editFileId && (
-                    <button type="button" className="edit-files" onClick={() => setEditingGame(game)} disabled={busy}>
+                    <button type="button" className="game-action" onClick={() => setEditingGame(game)} disabled={busy}>
                       Edit files
                     </button>
                   )}
+                  <button
+                    type="button"
+                    className="game-action"
+                    aria-label={`Delete ${game.name}`}
+                    onClick={() => setDeletingGame(game)}
+                    disabled={busy || savingId !== null}
+                  >
+                    Delete
+                  </button>
                   {game.files?.length ? (
                     <ul className="game-files">
                       {game.files.map((file) => (
@@ -738,6 +819,13 @@ function App() {
       )}
       {conflicts.length > 0 && (
         <ConflictDialog conflicts={conflicts} games={games} onAnswer={answerConflicts} />
+      )}
+      {deletingGame && (
+        <DeleteDialog
+          game={deletingGame}
+          onDelete={() => deleteGame(deletingGame)}
+          onClose={() => setDeletingGame(null)}
+        />
       )}
       {editingGame && (
         <GameDialog

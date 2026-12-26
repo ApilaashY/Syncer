@@ -205,6 +205,29 @@ fn set_game_sources(
     Ok(updated)
 }
 
+fn take_game(games: &mut Vec<Game>, index: usize, previous: &Game) -> Result<(), String> {
+    if games.get(index) != Some(previous) {
+        return Err("Game list changed; restart Syncer before deleting this game".into());
+    }
+    games.remove(index);
+    Ok(())
+}
+
+/// Remove a game from the list. Its data, backups and sync history are kept.
+#[tauri::command]
+fn delete_game(
+    app: tauri::AppHandle,
+    state: State<'_, network::ServerState>,
+    index: usize,
+    previous: Game,
+) -> Result<(), String> {
+    let _guard = state.games_lock.lock().map_err(|e| e.to_string())?;
+    let path = games_file(&app)?;
+    let mut games = read_games(&path)?;
+    take_game(&mut games, index, &previous)?;
+    write_games(&path, &games)
+}
+
 #[tauri::command]
 fn tailscale_status(
     state: State<'_, network::ServerState>,
@@ -368,6 +391,7 @@ pub fn run() {
             add_game,
             set_game_file_id,
             set_game_sources,
+            delete_game,
             tailscale_status,
             start_tailscale,
             client_connection_status,
@@ -477,6 +501,36 @@ mod tests {
         games.pop();
         games[0].data_path = "/both".into();
         assert!(validate_games(&games).is_err());
+    }
+
+    #[test]
+    fn deletes_only_the_expected_game_and_keeps_its_data() {
+        let dir = TestDir::new();
+        let path = dir.0.join("games.json");
+        let save = dir.0.join("Game.sav");
+        fs::write(&save, b"save").unwrap();
+        // Two entries for the same file, which is a reason to delete one.
+        let game = |id: &str| Game {
+            name: "Game".into(),
+            file_id: id.into(),
+            data_path: save.to_str().unwrap().into(),
+            files: vec![],
+        };
+        write_games(&path, &[game("Game"), game("game"), game("")]).unwrap();
+
+        let mut games = read_games(&path).unwrap();
+        assert!(take_game(&mut games, 1, &game("Game")).is_err());
+        assert!(take_game(&mut games, 3, &game("game")).is_err());
+        assert_eq!(games.len(), 3);
+        take_game(&mut games, 0, &game("Game")).unwrap();
+        take_game(&mut games, 1, &game("")).unwrap();
+        write_games(&path, &games).unwrap();
+        assert_eq!(read_games(&path).unwrap(), [game("game")]);
+        assert_eq!(fs::read(&save).unwrap(), b"save");
+
+        take_game(&mut games, 0, &game("game")).unwrap();
+        write_games(&path, &games).unwrap();
+        assert!(read_games(&path).unwrap().is_empty());
     }
 
     #[test]
