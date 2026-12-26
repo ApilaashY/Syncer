@@ -70,7 +70,7 @@ fn choose_mapping(item: &PathRequest) -> io::Result<Option<PathBuf>> {
     }
 }
 
-fn run() -> Result<(), String> {
+fn run() -> Result<bool, String> {
     let config_path = std::env::var_os("SYNCER_CONFIG")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("client-app/src/config.json"));
@@ -83,12 +83,13 @@ fn run() -> Result<(), String> {
     let result = connection::sync(&mut stream, &config_path, &mut config, choose_mapping)
         .map_err(|e| format!("Transfer failed: {e}"))?;
     println!("{result}");
-    Ok(())
+    Ok(result.failed == 0)
 }
 
 fn main() -> ExitCode {
     match run() {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
         Err(error) => {
             eprintln!("{error}");
             ExitCode::FAILURE

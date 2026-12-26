@@ -50,6 +50,73 @@ interface FileRow extends GameFile {
   key: number;
 }
 
+interface Conflict {
+  fileId: string;
+  reasons: string[];
+}
+
+interface ConflictDialogProps {
+  conflicts: Conflict[];
+  games: Game[];
+  onAnswer: (approved: string[]) => void;
+}
+
+function ConflictDialog({ conflicts, games, onAnswer }: ConflictDialogProps) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const [approved, setApproved] = useState<string[]>([]);
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (dialog && !dialog.open) dialog.showModal();
+  }, []);
+
+  function toggle(fileId: string, checked: boolean) {
+    setApproved((current) => checked ? [...current, fileId] : current.filter((id) => id !== fileId));
+  }
+
+  return (
+    <dialog
+      ref={dialogRef}
+      className="game-dialog"
+      aria-labelledby="conflict-title"
+      onCancel={(event) => {
+        event.preventDefault();
+        onAnswer([]);
+      }}
+    >
+      <h2 id="conflict-title">Replace newer data?</h2>
+      <p className="hint">
+        These games have data that this sync would replace. Select the ones to replace; the rest are skipped.
+        Replaced files are kept in a backup.
+      </p>
+      <ul className="conflicts">
+        {conflicts.map(({ fileId, reasons }) => {
+          const game = games.find((item) => item.fileId.trim() === fileId);
+          return (
+            <li key={fileId}>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={approved.includes(fileId)}
+                  onChange={(e) => toggle(fileId, e.target.checked)}
+                />
+                {game?.name ?? fileId}: {game?.direction === "laptop" ? "Miyoo to laptop" : "laptop to Miyoo"}
+              </label>
+              {reasons.map((reason) => <p key={reason}>{reason}</p>)}
+            </li>
+          );
+        })}
+      </ul>
+      <div className="dialog-actions">
+        <button type="button" onClick={() => onAnswer([])} autoFocus>Skip these games</button>
+        <button type="button" className="primary" onClick={() => onAnswer(approved)} disabled={approved.length === 0}>
+          Replace selected
+        </button>
+      </div>
+    </dialog>
+  );
+}
+
 function hasValidSources(game: SavedGame) {
   return typeof game.dataPath === "string" && (game.files === undefined || (Array.isArray(game.files) &&
     game.files.every((file) => file && typeof file.label === "string" && typeof file.path === "string")));
@@ -205,8 +272,9 @@ function GameDialog({ game, existingIds, onSave, onClose }: GameDialogProps) {
         {multiple ? (
           <>
             <p className="hint">
-              Labels match files between devices, so names and folders can differ. Files that do not exist yet are
-              skipped. If you change a label, the Miyoo asks for that file's path again.
+              Labels match files between devices, so names and folders can differ. Files do not need to
+              exist yet. If only the receiving device has a file, it is moved to a backup there. If you change a label,
+              the Miyoo asks for that file's path again.
             </p>
             {files.length > 0 && (
               <ul className="file-rows">
@@ -276,6 +344,7 @@ function App() {
   const [gamesAvailable, setGamesAvailable] = useState(false);
   const [showAddGame, setShowAddGame] = useState(false);
   const [editingGame, setEditingGame] = useState<Game | null>(null);
+  const [conflicts, setConflicts] = useState<Conflict[]>([]);
   const [savingId, setSavingId] = useState<string | null>(null);
   const [startingTailscale, setStartingTailscale] = useState(false);
   const [tailscale, setTailscale] = useState<TailscaleStatus>({
@@ -405,6 +474,34 @@ function App() {
     };
   }, []);
 
+  useEffect(() => {
+    let active = true;
+    let unlisten: UnlistenFn | undefined;
+    listen<Conflict[]>("syncer://conflicts", (event) => {
+      if (active) setConflicts(event.payload);
+    })
+      .then((stop) => {
+        if (active) unlisten = stop;
+        else stop();
+      })
+      .catch((e) => {
+        if (active) setStatus(`Could not listen for sync conflicts: ${e}`);
+      });
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, []);
+
+  async function answerConflicts(approved: string[]) {
+    setConflicts([]);
+    try {
+      await invoke("answer_conflicts", { approved });
+    } catch (e) {
+      setStatus(`Could not continue the sync: ${e}`);
+    }
+  }
+
   async function addGame(game: SavedGame & { fileId: string }) {
     const saved = await invoke<SavedGame & { fileId: string }>("add_game", { game });
     setGames((current) => [...current, {
@@ -500,9 +597,12 @@ function App() {
     try {
       const result = await invoke<string>("submit_game_plan", { gamePlan, games: selectedGames });
       setStatus(result);
+      // The next sync is usually in the other direction, so never reuse an old choice.
+      setGames((current) => current.map((game) => ({ ...game, direction: "none" })));
     } catch (e) {
       setStatus(`Sync failed: ${e}`);
     } finally {
+      setConflicts([]);
       setBusy(false);
     }
   }
@@ -536,7 +636,7 @@ function App() {
         <div className="section-header">
           <div>
             <h2 id="games-title">Games</h2>
-            <p>Choose an action for each game. Selections reset after restarting.</p>
+            <p>Choose an action for each game. Selections reset after each sync.</p>
           </div>
           <button type="button" onClick={() => setShowAddGame(true)} disabled={loadingGames || !gamesAvailable}>
             Add New Game
@@ -610,9 +710,9 @@ function App() {
       <footer className="footer">
         <div aria-live="polite">
           {connectionError && <p className="error">{connectionError}</p>}
-          {status && <p>{status}</p>}
+          {status && <p className="status">{status}</p>}
         </div>
-        <button type="button" className="primary sync-button" onClick={sync} disabled={!connected || !tailscale.running || busy || loadingGames || savingId !== null}>
+        <button type="button" className="primary sync-button" onClick={sync} disabled={!connected || !tailscale.running || busy || loadingGames || savingId !== null || games.every((game) => game.direction === "none")}>
           {busy ? "Syncing..." : "Sync"}
         </button>
       </footer>
@@ -623,6 +723,9 @@ function App() {
           onSave={addGame}
           onClose={() => setShowAddGame(false)}
         />
+      )}
+      {conflicts.length > 0 && (
+        <ConflictDialog conflicts={conflicts} games={games} onAnswer={answerConflicts} />
       )}
       {editingGame && (
         <GameDialog

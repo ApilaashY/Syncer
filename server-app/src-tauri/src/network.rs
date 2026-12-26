@@ -1,12 +1,16 @@
+use crate::history::{self, Conflict, History, LastSync, find_conflict};
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-use syncer_client::transfer::DataSource;
+use syncer_client::protocol::{self, GamePlan, Message};
+use syncer_client::session::{self, Job, Report};
+use syncer_client::transfer::{BackupStore, DataSource};
 use tauri::{AppHandle, Emitter};
 
 const PORT: u16 = 7878;
@@ -37,6 +41,7 @@ pub struct ServerState {
     inner: Arc<Mutex<Inner>>,
     pub games_lock: Arc<Mutex<()>>,
     tailscale_lock: Arc<Mutex<()>>,
+    approval: Arc<Mutex<Option<Sender<Vec<String>>>>>,
 }
 
 #[derive(Deserialize)]
@@ -433,11 +438,32 @@ pub fn finish_connection(app: &AppHandle, state: &ServerState) {
     }
 }
 
+/// Show the conflicts to the user and wait for the games they choose to replace.
+pub fn ask_approval(
+    app: &AppHandle,
+    state: &ServerState,
+    conflicts: Vec<Conflict>,
+) -> Result<Vec<String>, String> {
+    let (sender, receiver) = mpsc::channel();
+    *state.approval.lock().map_err(|e| e.to_string())? = Some(sender);
+    app.emit("syncer://conflicts", conflicts)
+        .map_err(|e| format!("Could not show conflicts: {e}"))?;
+    receiver.recv().map_err(|e| e.to_string())
+}
+
+pub fn answer_approval(state: &ServerState, approved: Vec<String>) -> Result<(), String> {
+    let sender = state.approval.lock().map_err(|e| e.to_string())?.take();
+    sender
+        .ok_or("No sync is waiting for an answer")?
+        .send(approved)
+        .map_err(|e| e.to_string())
+}
+
 pub fn encode_plan(
     plan: &[(String, bool)],
     paths: &[(bool, DataSource)],
-) -> Result<syncer_client::protocol::GamePlan, String> {
-    use syncer_client::protocol::{DataKind, GamePlan, PlanFile, PlanItem, VERSION};
+) -> Result<GamePlan, String> {
+    use syncer_client::protocol::{DataKind, PlanFile, PlanItem, VERSION};
     let file_name = |path: &Path| {
         path.file_name()
             .and_then(|name| name.to_str())
@@ -506,13 +532,21 @@ pub fn encode_plan(
     })
 }
 
+/// Where the desktop keeps data about its transfers.
+pub struct Storage {
+    pub temp: PathBuf,
+    pub backups: BackupStore,
+    pub history: PathBuf,
+}
+
+/// Send the plan, let `approve` choose which conflicting games to replace, then transfer.
 pub fn transfer(
     stream: &mut TcpStream,
-    plan: &syncer_client::protocol::GamePlan,
+    plan: GamePlan,
     paths: &[(bool, DataSource)],
-    temp_store: &Path,
-) -> Result<(usize, usize), String> {
-    use syncer_client::protocol::{self, PlanResponse};
+    storage: &Storage,
+    approve: impl FnOnce(Vec<Conflict>) -> Result<Vec<String>, String>,
+) -> Result<Report, String> {
     stream.set_nonblocking(false).map_err(|e| e.to_string())?;
     stream
         .set_read_timeout(Some(IO_TIMEOUT))
@@ -520,31 +554,100 @@ pub fn transfer(
     stream
         .set_write_timeout(Some(IO_TIMEOUT))
         .map_err(|e| e.to_string())?;
-    protocol::write_frame(stream, plan).map_err(|e| e.to_string())?;
+    let ids: Vec<String> = plan.items.iter().map(|i| i.file_id.clone()).collect();
+    protocol::write_message(stream, &Message::Plan(plan)).map_err(|e| e.to_string())?;
     stream.set_read_timeout(None).map_err(|e| e.to_string())?;
-    let response: std::io::Result<PlanResponse> = protocol::read_frame(stream);
+    let response = protocol::read_message(stream);
     stream
         .set_read_timeout(Some(IO_TIMEOUT))
         .map_err(|e| e.to_string())?;
-    let response = response.map_err(|e| format!("Could not receive plan response: {e}"))?;
-    if response.version != protocol::VERSION || response.accepted.len() != paths.len() {
-        return Err("Invalid game plan response".into());
-    }
-    let mut count = 0;
-    let mut missing = 0;
-    for (((client_sends, source), accepted), item) in paths.iter().zip(response.accepted).zip(&plan.items) {
-        if !accepted {
+    let replies = match response {
+        Ok(Message::Response(response))
+            if response.version == protocol::VERSION && response.items.len() == paths.len() =>
+        {
+            response.items
+        }
+        Ok(_) => return Err("Invalid game plan response".into()),
+        Err(e) => return Err(format!("Could not receive plan response: {e}")),
+    };
+
+    let mut history = History::load(storage.history.clone());
+    let mut report = Report::default();
+    let mut conflicts = Vec::new();
+    // This device's data for each item that can be synced.
+    let mut local = Vec::with_capacity(paths.len());
+    for ((id, reply), (client_sends, source)) in ids.iter().zip(&replies).zip(paths) {
+        if !reply.accepted {
+            report.skip(id, reply.reason.as_deref());
+            local.push(None);
             continue;
         }
-        missing += if *client_sends {
-            source.receive(stream, temp_store)
-        } else {
-            source.send(stream)
+        match history::describe(source) {
+            Ok(laptop) => {
+                let last = history.get(id);
+                conflicts.extend(find_conflict(id, *client_sends, &laptop, reply, last));
+                local.push(Some(laptop));
+            }
+            Err(e) => {
+                report.skip(id, Some(&e.to_string()));
+                local.push(None);
+            }
         }
-        .map_err(|e| format!("Transfer for {} failed: {e}", item.file_id))?;
-        count += 1;
     }
-    Ok((count, missing))
+    let mut declined: Vec<String> = conflicts.iter().map(|c| c.file_id.clone()).collect();
+    if !conflicts.is_empty() {
+        let approved = approve(conflicts)?;
+        declined.retain(|id| !approved.contains(id));
+    }
+    for (id, local) in ids.iter().zip(&mut local) {
+        if local.is_some() && declined.contains(id) {
+            report.skip(id, None);
+            *local = None;
+        }
+    }
+    let decision = local.iter().map(Option::is_some).collect();
+    protocol::write_message(stream, &Message::Decision(decision)).map_err(|e| e.to_string())?;
+
+    let mut jobs = Vec::new();
+    for ((id, local), (client_sends, source)) in ids.iter().zip(&local).zip(paths) {
+        if local.is_some() {
+            jobs.push(Job {
+                id,
+                sending: !client_sends,
+                source,
+            });
+        }
+    }
+    let connected = session::run_jobs(
+        stream,
+        &jobs,
+        &storage.temp,
+        &storage.backups,
+        &mut report,
+        |job, received| {
+            let index = ids.iter().position(|id| id == job.id);
+            let Some(index) = index else { return };
+            let laptop = local[index].as_ref().and_then(|l| l.digest.clone());
+            let last = if job.sending {
+                LastSync {
+                    laptop,
+                    miyoo: received,
+                }
+            } else {
+                LastSync {
+                    laptop: received,
+                    miyoo: replies[index].digest.clone(),
+                }
+            };
+            history.record(job.id, last);
+        },
+    );
+    if connected {
+        if let Err(e) = protocol::write_message(stream, &Message::Done) {
+            eprintln!("Could not tell the client that the sync is complete: {e}");
+        }
+    }
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -668,156 +771,207 @@ exit 1
         assert!(started.elapsed() < Duration::from_secs(3));
     }
 
-    #[test]
-    fn exchanges_game_plan_and_files_in_both_directions() {
-        let dir = TestDir::new();
-        let server_send = dir.0.join("server-send");
-        let server_receive = dir.0.join("server-receive");
-        let client_send = dir.0.join("client-send");
-        let client_receive = dir.0.join("client-receive");
-        fs::write(&server_send, vec![7; 5000]).unwrap();
-        fs::write(&client_send, b"client save").unwrap();
-        let server_set = dir.0.join("server-set");
-        fs::write(dir.0.join("Emerald.srm"), b"srm").unwrap();
-        fs::write(dir.0.join("Emerald.state"), b"state").unwrap();
+    fn storage(dir: &Path) -> Storage {
+        Storage {
+            temp: dir.join("server-temp"),
+            backups: BackupStore::new(dir.join("server-backups")),
+            history: history::history_file(dir),
+        }
+    }
+
+    /// Run the real client against the server and return both reports.
+    fn run_sync(
+        dir: &Path,
+        plan: &[(String, bool)],
+        paths: &[(bool, DataSource)],
+        saves: serde_json::Value,
+        approve: impl FnOnce(Vec<Conflict>) -> Result<Vec<String>, String> + Send,
+    ) -> (Report, Report) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let temp = dir.0.join("server-temp");
-        let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let plan = vec![
-                ("upload".into(), true),
-                ("download".into(), false),
-                ("skip".into(), true),
-                ("set".into(), true),
-            ];
-            let paths = vec![
-                (true, DataSource::Path(server_receive.clone())),
-                (false, DataSource::Path(server_send)),
-                (true, DataSource::Path(temp.join("skipped"))),
-                (
-                    true,
-                    DataSource::Files(vec![
-                        ("srm".into(), server_set.join("Game.srm")),
-                        ("state".into(), server_set.join("Game.state")),
-                        ("png".into(), server_set.join("Game.state.png")),
-                    ]),
-                ),
-            ];
-            assert_eq!(
-                transfer(
-                    &mut stream,
-                    &encode_plan(&plan, &paths).unwrap(),
-                    &paths,
-                    &temp
-                )
-                .unwrap(),
-                (3, 1)
-            );
-            assert_eq!(fs::read(server_receive).unwrap(), b"client save");
-            assert_eq!(fs::read(server_set.join("Game.srm")).unwrap(), b"srm");
-            assert_eq!(fs::read(server_set.join("Game.state")).unwrap(), b"state");
-            assert!(!server_set.join("Game.state.png").exists());
-        });
-        let mut client = TcpStream::connect(addr).unwrap();
-        let config_path = dir.0.join("config.json");
+        let address = listener.local_addr().unwrap();
+        let config_path = dir.join("client/config.json");
+        fs::create_dir_all(dir.join("client")).unwrap();
         fs::write(
             &config_path,
-            serde_json::json!({
-                "tmp-store": dir.0.join("client-temp"),
-                "target-ip": "preserved",
-                "saves": []
-            })
-            .to_string(),
+            serde_json::json!({"tmp-store": dir.join("client-temp"), "saves": saves}).to_string(),
         )
         .unwrap();
-        let mut config = syncer_client::connection::ClientConfig::load(&config_path).unwrap();
-        let result =
-            syncer_client::connection::sync(&mut client, &config_path, &mut config, |item| {
-                Ok(match item.file_id.as_str() {
-                    "upload" => Some(client_send.clone()),
-                    "download" => Some(client_receive.clone()),
-                    "skip" => None,
-                    "set" => {
-                        let label = item.label.as_deref().unwrap();
-                        let suffix = if label == "png" { "state.png" } else { label };
-                        Some(dir.0.join(format!("Emerald.{suffix}")))
-                    }
-                    _ => panic!("unexpected ID"),
-                })
-            })
+        thread::scope(|scope| {
+            let server = scope.spawn(|| {
+                let (mut stream, _) = listener.accept().unwrap();
+                let encoded = encode_plan(plan, paths).unwrap();
+                transfer(&mut stream, encoded, paths, &storage(dir), approve).unwrap()
+            });
+            let mut stream = TcpStream::connect(address).unwrap();
+            stream.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+            let mut config =
+                syncer_client::connection::ClientConfig::load(&config_path).unwrap();
+            let client = syncer_client::connection::sync(
+                &mut stream,
+                &config_path,
+                &mut config,
+                |_| Ok(None),
+            )
             .unwrap();
-        assert_eq!(
-            result,
-            "Synced 3 item(s); skipped 1; 1 listed file(s) did not exist on the sender"
-        );
-        server.join().unwrap();
-        assert_eq!(fs::read(client_receive).unwrap(), vec![7; 5000]);
-        let saved: serde_json::Value =
-            serde_json::from_slice(&fs::read(config_path).unwrap()).unwrap();
-        assert_eq!(saved["target-ip"], "preserved");
-        assert_eq!(saved["saves"].as_array().unwrap().len(), 3);
+            (server.join().unwrap(), client)
+        })
+    }
+
+    #[test]
+    fn exchanges_files_in_both_directions_and_skips_only_bad_games() {
+        let dir = TestDir::new();
+        let path = |name: &str| dir.0.join(name);
+        fs::write(path("laptop.srm"), vec![7; 5000]).unwrap();
+        fs::write(path("miyoo.srm"), b"client save").unwrap();
+        fs::write(path("Emerald.srm"), b"srm").unwrap();
+        fs::create_dir(path("folder")).unwrap();
+        let plan: Vec<(String, bool)> = [
+            ("upload", true),
+            ("download", false),
+            ("declined", true),
+            ("gone", true),
+            ("shared", false),
+            ("blocked", true),
+            ("set", true),
+        ]
+        .map(|(id, sends)| (id.to_string(), sends))
+        .to_vec();
+        let set = |stem: &str| {
+            DataSource::Files(
+                ["srm", "state"]
+                    .map(|l| (l.to_string(), path(&format!("{stem}.{l}"))))
+                    .to_vec(),
+            )
+        };
+        let paths = vec![
+            (true, DataSource::Path(path("received.srm"))),
+            (false, DataSource::Path(path("laptop.srm"))),
+            (true, DataSource::Path(path("unused"))),
+            (true, DataSource::Path(path("unused2"))),
+            (false, DataSource::Path(path("laptop.srm"))),
+            // The parent is a file, so this can only fail when installing.
+            (true, DataSource::Path(path("Emerald.srm/blocked"))),
+            (true, set("Game")),
+        ];
+        let saves = serde_json::json!([
+            {"file_id": "upload", "store_url": path("miyoo.srm")},
+            {"file_id": "download", "store_url": path("miyoo-received.srm")},
+            {"file_id": "gone", "store_url": path("does-not-exist")},
+            {"file_id": "shared", "store_url": path("miyoo-received.srm")},
+            {"file_id": "blocked", "store_url": path("laptop.srm")},
+            {"file_id": "set", "files": {
+                "srm": path("Emerald.srm"), "state": path("Emerald.state")
+            }},
+        ]);
+        let (server, client) = run_sync(&dir.0, &plan, &paths, saves, |_| {
+            panic!("no data would be lost")
+        });
+        for report in [&server, &client] {
+            assert_eq!(report.synced, 3, "{report}");
+            assert_eq!(report.skipped + report.failed, 4, "{report}");
+            assert_eq!(report.missing, 1, "{report}");
+            let text = report.to_string();
+            assert!(text.contains("gone skipped"), "{text}");
+            assert!(text.contains("same location"), "{text}");
+            assert!(text.contains("blocked"), "{text}");
+        }
+        assert_eq!(fs::read(path("received.srm")).unwrap(), b"client save");
+        assert_eq!(fs::read(path("miyoo-received.srm")).unwrap(), vec![7; 5000]);
+        assert_eq!(fs::read(path("Game.srm")).unwrap(), b"srm");
+    }
+
+    #[test]
+    fn asks_before_discarding_unsynced_progress_and_keeps_a_backup() {
+        let dir = TestDir::new();
+        let laptop = dir.0.join("laptop.srm");
+        let miyoo = dir.0.join("miyoo.srm");
+        fs::write(&laptop, b"first").unwrap();
+        let paths = vec![(false, DataSource::Path(laptop.clone()))];
+        let plan = vec![("game".to_string(), false)];
+        let saves = serde_json::json!([{"file_id": "game", "store_url": miyoo}]);
+        let sync = |approve: fn(Vec<Conflict>) -> Result<Vec<String>, String>| {
+            run_sync(&dir.0, &plan, &paths, saves.clone(), approve).0
+        };
+        let unexpected = |_: Vec<Conflict>| panic!("unexpected conflict");
+
+        assert_eq!(sync(unexpected).synced, 1);
+        // Normal use: only the sender changed.
+        fs::write(&laptop, b"second").unwrap();
+        assert_eq!(sync(unexpected).synced, 1);
+        assert_eq!(fs::read(&miyoo).unwrap(), b"second");
+
+        fs::write(&miyoo, b"played on miyoo").unwrap();
+        let report = sync(|conflicts| {
+            assert!(conflicts[0].reasons[0].contains("wrong direction"));
+            Ok(vec![])
+        });
+        assert_eq!((report.synced, report.skipped), (0, 1));
+        assert_eq!(fs::read(&miyoo).unwrap(), b"played on miyoo");
+
+        assert_eq!(sync(|_| Ok(vec!["game".into()])).synced, 1);
+        assert_eq!(fs::read(&miyoo).unwrap(), b"second");
+        let backups = BackupStore::new(dir.0.join("client/backups")).game_dir("game");
+        let saved = fs::read_dir(backups)
+            .unwrap()
+            .any(|b| fs::read(b.unwrap().path().join("0-miyoo.srm")).unwrap() == b"played on miyoo");
+        assert!(saved);
     }
 
     #[test]
     fn waits_for_client_approval_beyond_transfer_timeout() {
-        use syncer_client::protocol::{self, GamePlan, PlanResponse};
+        use syncer_client::protocol::{ItemReply, PlanResponse};
 
+        let dir = TestDir::new();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
+        let storage = storage(&dir.0);
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let plan = vec![("skipped".into(), true)];
             let paths = vec![(true, DataSource::Path(PathBuf::from("unused")))];
-            transfer(
-                &mut stream,
-                &encode_plan(&plan, &paths).unwrap(),
-                &paths,
-                Path::new("."),
-            )
+            let plan = encode_plan(&plan, &paths).unwrap();
+            transfer(&mut stream, plan, &paths, &storage, |_| panic!("no conflict"))
         });
         let mut client = TcpStream::connect(address).unwrap();
-        let _: GamePlan = protocol::read_frame(&mut client).unwrap();
+        protocol::read_message(&mut client).unwrap();
         thread::sleep(IO_TIMEOUT + Duration::from_millis(250));
-        protocol::write_frame(
+        protocol::write_message(
             &mut client,
-            &PlanResponse {
+            &Message::Response(PlanResponse {
                 version: protocol::VERSION,
-                accepted: vec![false],
-            },
+                items: vec![ItemReply::default()],
+            }),
         )
         .unwrap();
-        assert_eq!(server.join().unwrap().unwrap(), (0, 0));
+        let report = server.join().unwrap().unwrap();
+        assert_eq!((report.synced, report.skipped), (0, 1));
     }
 
     #[test]
     fn rejects_invalid_plan_response_before_transferring() {
-        use syncer_client::protocol::{self, GamePlan, PlanResponse};
+        use syncer_client::protocol::PlanResponse;
 
         let dir = TestDir::new();
         let source = dir.0.join("source");
         fs::write(&source, b"save").unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
+        let storage = storage(&dir.0);
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let plan = vec![("game".into(), false)];
             let paths = vec![(false, DataSource::Path(source))];
-            transfer(
-                &mut stream,
-                &encode_plan(&plan, &paths).unwrap(),
-                &paths,
-                Path::new("."),
-            )
+            let plan = encode_plan(&plan, &paths).unwrap();
+            transfer(&mut stream, plan, &paths, &storage, |_| panic!("no conflict"))
         });
         let mut client = TcpStream::connect(address).unwrap();
-        let _: GamePlan = protocol::read_frame(&mut client).unwrap();
-        protocol::write_frame(
+        protocol::read_message(&mut client).unwrap();
+        protocol::write_message(
             &mut client,
-            &PlanResponse {
+            &Message::Response(PlanResponse {
                 version: protocol::VERSION,
-                accepted: vec![],
-            },
+                items: vec![],
+            }),
         )
         .unwrap();
         assert!(

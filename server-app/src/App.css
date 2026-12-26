@@ -54,7 +54,7 @@ button.primary:hover:not(:disabled) {
   background: #304bbc;
 }
 
-input:not([type="radio"]) {
+input:not([type="radio"], [type="checkbox"]) {
   min-width: 0;
   width: 100%;
   padding: 0.6rem 0.7rem;
@@ -308,6 +308,29 @@ h2 {
 .hint {
   color: #657187;
   font-size: 0.85rem;
+}
+
+.status {
+  white-space: pre-line;
+}
+
+.conflicts {
+  display: grid;
+  gap: 0.9rem;
+  margin: 1rem 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.conflicts label {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.conflicts p {
+  margin: 0.2rem 0 0 1.5rem;
+  font-size: 0.9rem;
 }
 
 .file-rows {

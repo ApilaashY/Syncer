@@ -1,15 +1,12 @@
+mod history;
 mod network;
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use syncer_client::transfer::{self, DataSource};
+use syncer_client::transfer::{self, BackupStore, DataSource};
 use tauri::{Manager, State};
-
-static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -102,35 +99,19 @@ fn validate_games(games: &[Game]) -> Result<(), String> {
 fn write_games(path: &Path, games: &[Game]) -> Result<(), String> {
     validate_games(games)?;
     let json = serde_json::to_vec_pretty(games).map_err(|e| e.to_string())?;
-    let parent = path.parent().ok_or("Game list has no parent directory")?;
-    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    let (temporary, mut file) = loop {
-        let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-        let temporary = parent.join(format!(".games-{}-{id}.tmp", std::process::id()));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
-        {
-            Ok(file) => break (temporary, file),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(format!("Could not save games: {error}")),
+    transfer::write_atomic(path, &json).map_err(|e| format!("Could not save games: {e}"))
+}
+
+/// Reject a location that another game already syncs, since each would overwrite the other.
+fn check_overlap(games: &[Game], index: usize) -> Result<(), String> {
+    let source = games[index].source();
+    for (other, game) in games.iter().enumerate() {
+        if other != index && transfer::sources_overlap(&source, &game.source()) {
+            return Err(format!(
+                "{} already syncs the same file, or a folder that overlaps it",
+                game.name
+            ));
         }
-    };
-    let result = (|| {
-        file.write_all(&json)?;
-        file.flush()?;
-        drop(file);
-        fs::rename(&temporary, path)
-    })();
-    if let Err(error) = result {
-        if let Err(cleanup) = fs::remove_file(&temporary) {
-            eprintln!(
-                "Could not remove temporary game list {}: {cleanup}",
-                temporary.display()
-            );
-        }
-        return Err(format!("Could not save games: {error}"));
     }
     Ok(())
 }
@@ -157,6 +138,7 @@ fn add_game(
     let path = games_file(&app)?;
     let mut games = read_games(&path)?;
     games.push(game.clone());
+    check_overlap(&games, games.len() - 1)?;
     write_games(&path, &games)?;
     Ok(game)
 }
@@ -218,6 +200,7 @@ fn set_game_sources(
     let path = games_file(&app)?;
     let mut games = read_games(&path)?;
     let updated = replace_sources(&mut games, index, &previous, data_path, files)?;
+    check_overlap(&games, index)?;
     write_games(&path, &games)?;
     Ok(updated)
 }
@@ -258,7 +241,7 @@ fn prepare_plan(
         return Err("Game plan does not match the selected games".into());
     }
     let mut seen = HashSet::new();
-    let mut paths = Vec::with_capacity(plan.len());
+    let mut paths: Vec<(bool, DataSource)> = Vec::with_capacity(plan.len());
     for (id, client_sends) in plan {
         if !seen.insert(id) {
             return Err(format!("Duplicate file ID in game plan: {id}"));
@@ -275,22 +258,22 @@ fn prepare_plan(
         }
         let source = game.source();
         if !client_sends {
-            match &source {
-                DataSource::Path(path) => {
-                    let metadata = fs::symlink_metadata(path)
-                        .map_err(|e| format!("Cannot send {}: {e}", path.display()))?;
-                    if !metadata.file_type().is_file() && !metadata.file_type().is_dir() {
-                        return Err(format!(
-                            "Cannot send {}: not a regular file or directory",
-                            path.display()
-                        ));
-                    }
-                }
-                DataSource::Files(files) => {
-                    transfer::existing_files(files)
-                        .map_err(|e| format!("Cannot send {}: {e}", game.name))?;
-                }
+            let digest = source
+                .digest()
+                .map_err(|e| format!("Cannot send {}: {e}", game.name))?;
+            if digest.is_none() {
+                return Err(format!("Cannot send {}: its files do not exist", game.name));
             }
+        }
+        if let Some((_, other)) = paths
+            .iter()
+            .zip(plan)
+            .find(|((_, other), _)| transfer::sources_overlap(other, &source))
+        {
+            return Err(format!(
+                "{} and {id} sync the same file or overlapping folders",
+                other.0
+            ));
         }
         paths.push((*client_sends, source));
     }
@@ -322,23 +305,35 @@ async fn submit_game_plan(
     };
     let paths = prepare_plan(&game_plan, &games, &saved)?;
     let encoded_plan = network::encode_plan(&game_plan, &paths)?;
-    let temp_store = app
-        .path()
-        .app_cache_dir()
-        .map_err(|e| e.to_string())?
-        .join("transfers");
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let storage = network::Storage {
+        temp: app
+            .path()
+            .app_cache_dir()
+            .map_err(|e| e.to_string())?
+            .join("transfers"),
+        backups: BackupStore::new(data_dir.join("backups")),
+        history: history::history_file(&data_dir),
+    };
     let mut stream = network::take_connection(&state)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let _active = ActiveTransfer { app, state };
-        let (count, missing) = network::transfer(&mut stream, &encoded_plan, &paths, &temp_store)?;
-        Ok(transfer::summary(
-            count,
-            game_plan.len() - count,
-            missing,
-        ))
+        let active = ActiveTransfer { app, state };
+        network::transfer(&mut stream, encoded_plan, &paths, &storage, |conflicts| {
+            network::ask_approval(&active.app, &active.state, conflicts)
+        })
+        .map(|report| report.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// Continue a sync that is waiting on conflicts, replacing only the approved games.
+#[tauri::command]
+fn answer_conflicts(
+    state: State<'_, network::ServerState>,
+    approved: Vec<String>,
+) -> Result<(), String> {
+    network::answer_approval(&state, approved)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -361,7 +356,8 @@ pub fn run() {
             tailscale_status,
             start_tailscale,
             client_connection_status,
-            submit_game_plan
+            submit_game_plan,
+            answer_conflicts
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -370,6 +366,9 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
     struct TestDir(PathBuf);
 
@@ -450,6 +449,16 @@ mod tests {
             assert!(validate_games(&games).is_err());
         }
         games[0].files = vec![file("srm", "a")];
+        games.push(Game {
+            name: "Folder".into(),
+            file_id: "folder".into(),
+            data_path: dir.0.to_str().unwrap().into(),
+            files: vec![],
+        });
+        assert!(check_overlap(&games, 1).unwrap_err().contains("Game"));
+        games[1].data_path = dir.0.join("elsewhere").to_str().unwrap().into();
+        check_overlap(&games, 1).unwrap();
+        games.pop();
         games[0].data_path = "/both".into();
         assert!(validate_games(&games).is_err());
     }

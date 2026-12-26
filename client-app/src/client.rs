@@ -195,7 +195,11 @@ fn main() {
         }
     };
     match result {
-        Ok(msg) => ui.log(&msg),
+        Ok(report) => {
+            for line in report.to_string().lines() {
+                ui.log(line);
+            }
+        }
         Err(e) => ui.log(&e),
     }
 

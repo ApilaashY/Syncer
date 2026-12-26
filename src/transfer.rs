@@ -1,12 +1,20 @@
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const CHUNK_SIZE: usize = 4096;
 const MAX_HEADER_SIZE: usize = 1024 * 1024;
+const TEMP_PREFIX: &str = ".syncer-";
+const BACKUPS_PER_GAME: usize = 10;
+const KIND_FILE: u8 = 0;
+const KIND_FOLDER: u8 = 1;
+const KIND_FILES: u8 = 2;
+const KIND_FAILED: u8 = 255;
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Serialize, Deserialize)]
@@ -82,25 +90,79 @@ fn check_regular_file(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Send a file or folder, beginning with a one-byte type marker.
-pub fn send_data(writer: &mut impl Write, path: &Path) -> io::Result<()> {
-    let kind = fs::symlink_metadata(path)?.file_type();
-    if kind.is_file() {
-        writer.write_all(&[0])?;
-        send_file(writer, path)
-    } else if kind.is_dir() {
-        writer.write_all(&[1])?;
-        send_folder(writer, path)
-    } else {
-        Err(invalid("Only regular files and directories can be sent"))
+/// A failed transfer. After `Item` the connection is still usable for other items.
+#[derive(Debug)]
+pub enum TransferError {
+    Item(String),
+    Connection(io::Error),
+}
+
+impl From<io::Error> for TransferError {
+    fn from(error: io::Error) -> Self {
+        Self::Connection(error)
     }
 }
 
-/// Send a file header followed by exactly the advertised file bytes.
-pub fn send_file(writer: &mut impl Write, path: &Path) -> io::Result<()> {
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn hash_file(path: &Path) -> io::Result<[u8; 32]> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0; 16 * CHUNK_SIZE];
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            return Ok(hasher.finalize().into());
+        }
+        hasher.update(&buffer[..count]);
+    }
+}
+
+/// Copy to a new file and force its contents to disk.
+fn copy_synced(from: &Path, to: &Path) -> io::Result<()> {
+    let mut output = OpenOptions::new().write(true).create_new(true).open(to)?;
+    io::copy(&mut File::open(from)?, &mut output)?;
+    output.sync_all()
+}
+
+/// Force renames and removals in a directory to disk where the system supports it.
+fn sync_dir(path: &Path) {
+    #[cfg(unix)]
+    if let Err(e) = File::open(path).and_then(|dir| dir.sync_all()) {
+        eprintln!("Could not flush directory {}: {e}", path.display());
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+/// Replace a file so that it holds either its old or its new contents, never part of them.
+pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
+    let parent = parent_dir(path);
+    let staging = StagingDir::new(parent)?;
+    let temporary = staging.0.join("file");
+    let mut file = File::create(&temporary)?;
+    file.write_all(data)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&temporary, path)?;
+    sync_dir(parent);
+    Ok(())
+}
+
+/// Send a file header, exactly the advertised bytes, then their SHA-256 hash.
+fn send_file(writer: &mut impl Write, path: &Path) -> io::Result<()> {
     check_regular_file(path)?;
     let file = File::open(path)?;
-    let size = file.metadata()?.len();
+    let before = file.metadata()?;
+    let size = before.len();
     let header = FileHeader {
         name: file_name(path)?,
         chunks: size.div_ceil(CHUNK_SIZE as u64),
@@ -108,20 +170,37 @@ pub fn send_file(writer: &mut impl Write, path: &Path) -> io::Result<()> {
     };
     write_header(writer, &header)?;
     let mut reader = BufReader::new(file);
+    let mut hasher = Sha256::new();
     let mut remaining = size;
     let mut buffer = [0; CHUNK_SIZE];
     while remaining > 0 {
         let count = remaining.min(CHUNK_SIZE as u64) as usize;
         reader.read_exact(&mut buffer[..count])?;
+        hasher.update(&buffer[..count]);
         writer.write_all(&buffer[..count])?;
         remaining -= count as u64;
     }
-    writer.flush()
+    let after = fs::metadata(path)?;
+    if after.len() != size || after.modified()? != before.modified()? {
+        return Err(io::Error::other(format!(
+            "{} changed while it was being sent; close the emulator and try again",
+            path.display()
+        )));
+    }
+    writer.write_all(&hasher.finalize())
 }
 
 fn collect_files(root: &Path, dir: &Path, files: &mut Vec<String>) -> io::Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
+        // Skip files left behind if Syncer was interrupted.
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(TEMP_PREFIX)
+        {
+            continue;
+        }
         let path = entry.path();
         let kind = entry.file_type()?;
         if kind.is_dir() {
@@ -149,21 +228,7 @@ fn collect_files(root: &Path, dir: &Path, files: &mut Vec<String>) -> io::Result
     Ok(())
 }
 
-/// Send a list of relative file paths, followed by each file in list order.
-pub fn send_folder(writer: &mut impl Write, path: &Path) -> io::Result<()> {
-    if !fs::symlink_metadata(path)?.file_type().is_dir() {
-        return Err(invalid("Not a directory"));
-    }
-    let mut files = Vec::new();
-    collect_files(path, path, &mut files)?;
-    files.sort();
-    write_header(writer, &files)?;
-    for file in files {
-        send_file(writer, &path.join(relative_path(&file)?))?;
-    }
-    writer.flush()
-}
-
+#[derive(Debug)]
 struct StagingDir(PathBuf);
 
 impl StagingDir {
@@ -171,7 +236,7 @@ impl StagingDir {
         fs::create_dir_all(parent)?;
         loop {
             let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-            let path = parent.join(format!(".syncer-{}-{id}", std::process::id()));
+            let path = parent.join(format!("{TEMP_PREFIX}{}-{id}", std::process::id()));
             match fs::create_dir(&path) {
                 Ok(()) => return Ok(Self(path)),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -192,11 +257,12 @@ impl Drop for StagingDir {
     }
 }
 
+/// Store one incoming file and return its verified hash.
 fn receive_to_staging(
     reader: &mut impl Read,
     path: &Path,
     expected_name: Option<&str>,
-) -> io::Result<()> {
+) -> io::Result<[u8; 32]> {
     let header: FileHeader = read_header(reader)?;
     let name = relative_path(&header.name)?;
     if name.components().count() != 1
@@ -205,46 +271,38 @@ fn receive_to_staging(
     {
         return Err(invalid("Invalid file header"));
     }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let mut output = BufWriter::new(OpenOptions::new().write(true).create_new(true).open(path)?);
+    let mut hasher = Sha256::new();
     let mut remaining = header.size;
     let mut buffer = [0; CHUNK_SIZE];
     while remaining > 0 {
         let count = remaining.min(CHUNK_SIZE as u64) as usize;
         reader.read_exact(&mut buffer[..count])?;
+        hasher.update(&buffer[..count]);
         output.write_all(&buffer[..count])?;
         remaining -= count as u64;
     }
-    output.flush()
+    output.flush()?;
+    let mut expected = [0; 32];
+    reader.read_exact(&mut expected)?;
+    let actual: [u8; 32] = hasher.finalize().into();
+    if actual != expected {
+        return Err(invalid(format!("{} was damaged in transit", header.name)));
+    }
+    Ok(actual)
 }
 
-fn check_destination(destination: &Path) -> io::Result<()> {
+/// Whether a destination exists. Fails if it is anything but a regular file.
+fn destination_exists(destination: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(destination) {
-        Ok(metadata) if !metadata.file_type().is_file() => {
-            Err(invalid(format!(
-                "Destination is not a regular file: {}",
-                destination.display()
-            )))
-        }
-        Ok(_) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Ok(metadata) if !metadata.file_type().is_file() => Err(invalid(format!(
+            "Destination is not a regular file: {}",
+            destination.display()
+        ))),
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
     }
-}
-
-fn install_file(staged: &Path, destination: &Path) -> io::Result<()> {
-    check_destination(destination)?;
-    let parent = destination
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    fs::create_dir_all(parent)?;
-    let staging = StagingDir::new(parent)?;
-    let replacement = staging.0.join("file");
-    fs::copy(staged, &replacement)?;
-    fs::rename(replacement, destination)
 }
 
 fn ensure_folder_path(root: &Path, relative: &Path) -> io::Result<PathBuf> {
@@ -273,39 +331,259 @@ fn ensure_folder_path(root: &Path, relative: &Path) -> io::Result<PathBuf> {
     Ok(root.join(relative))
 }
 
-/// Receive a file or folder into temporary storage before installing it.
-pub fn receive_data(
-    reader: &mut impl Read,
-    destination: &Path,
-    temp_store: &Path,
-) -> io::Result<()> {
-    let mut kind = [0];
-    reader.read_exact(&mut kind)?;
-    match kind[0] {
-        0 => receive_file(reader, destination, temp_store),
-        1 => receive_folder(reader, destination, temp_store),
-        _ => Err(invalid("Invalid transfer type")),
+/// Keeps copies of files that a sync replaces or removes.
+#[derive(Clone, Debug)]
+pub struct BackupStore {
+    root: PathBuf,
+}
+
+#[derive(Serialize)]
+struct BackupEntry {
+    file: String,
+    original: String,
+}
+
+impl BackupStore {
+    pub fn new(root: PathBuf) -> Self {
+        Self { root }
+    }
+
+    /// Folder holding the numbered backups of a game.
+    pub fn game_dir(&self, id: &str) -> PathBuf {
+        let name: String = id
+            .chars()
+            .take(40)
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        let hash = hex(&Sha256::digest(id.as_bytes())[..4]);
+        self.root.join(format!("{name}-{hash}"))
+    }
+
+    /// Existing backups, oldest first. They are numbered because a handheld's clock may be wrong.
+    fn list(&self, id: &str) -> io::Result<Vec<(u64, PathBuf)>> {
+        let mut backups = Vec::new();
+        match fs::read_dir(self.game_dir(id)) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = entry?;
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let number = name.split_once('-').and_then(|(n, _)| n.parse().ok());
+                    if let Some(number) = number.filter(|_| entry.path().is_dir()) {
+                        backups.push((number, entry.path()));
+                    }
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        backups.sort();
+        Ok(backups)
+    }
+
+    /// Copy the files into a new backup and return the path of each copy.
+    fn save(&self, id: &str, files: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
+        if files.is_empty() {
+            return Ok(Vec::new());
+        }
+        let number = self.list(id)?.last().map_or(1, |(number, _)| number + 1);
+        let time = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |time| time.as_secs());
+        let dir = self.game_dir(id).join(format!("{number:06}-{time}"));
+        fs::create_dir_all(&dir)?;
+        let mut copies = Vec::with_capacity(files.len());
+        let mut manifest = Vec::with_capacity(files.len());
+        for (index, path) in files.iter().enumerate() {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let name = format!("{index}-{name}");
+            let copy = dir.join(&name);
+            copy_synced(path, &copy)?;
+            manifest.push(BackupEntry {
+                file: name,
+                original: path.display().to_string(),
+            });
+            copies.push(copy);
+        }
+        let manifest = serde_json::to_vec_pretty(&manifest).map_err(io::Error::other)?;
+        write_atomic(&dir.join("backup.json"), &manifest)?;
+        sync_dir(&self.game_dir(id));
+        Ok(copies)
+    }
+
+    fn prune(&self, id: &str) -> io::Result<()> {
+        let backups = self.list(id)?;
+        for (_, path) in &backups[..backups.len().saturating_sub(BACKUPS_PER_GAME)] {
+            fs::remove_dir_all(path)?;
+        }
+        Ok(())
     }
 }
 
-/// Receive a file into temporary storage, then replace the exact destination.
-pub fn receive_file(
-    reader: &mut impl Read,
-    destination: &Path,
-    temp_store: &Path,
-) -> io::Result<()> {
-    let staging = StagingDir::new(temp_store)?;
-    let file = staging.0.join("file");
-    receive_to_staging(reader, &file, None)?;
-    install_file(&file, destination)
+/// Local data for one game: a single file or folder, or a set of labelled files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DataSource {
+    Path(PathBuf),
+    Files(Vec<(String, PathBuf)>),
 }
 
-/// Stage the entire folder before merging its files into the destination.
-pub fn receive_folder(
-    reader: &mut impl Read,
-    destination: &Path,
-    temp_store: &Path,
-) -> io::Result<()> {
+impl DataSource {
+    pub fn paths(&self) -> Vec<&Path> {
+        match self {
+            Self::Path(path) => vec![path],
+            Self::Files(files) => files.iter().map(|(_, path)| path.as_path()).collect(),
+        }
+    }
+
+    /// The files that exist now, by label or relative path, or `None` if there is no data.
+    fn entries(&self) -> io::Result<Option<(u8, Vec<(String, PathBuf)>)>> {
+        match self {
+            Self::Path(path) => {
+                let kind = match fs::symlink_metadata(path) {
+                    Ok(metadata) => metadata.file_type(),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                    Err(e) => return Err(e),
+                };
+                if kind.is_file() {
+                    Ok(Some((KIND_FILE, vec![(String::new(), path.clone())])))
+                } else if kind.is_dir() {
+                    let mut names = Vec::new();
+                    collect_files(path, path, &mut names)?;
+                    names.sort();
+                    let mut files = Vec::with_capacity(names.len());
+                    for name in names {
+                        let file = path.join(relative_path(&name)?);
+                        files.push((name, file));
+                    }
+                    Ok(Some((KIND_FOLDER, files)))
+                } else {
+                    Err(invalid(format!(
+                        "Not a regular file or directory: {}",
+                        path.display()
+                    )))
+                }
+            }
+            Self::Files(files) => {
+                let mut existing = Vec::with_capacity(files.len());
+                for file in files {
+                    if destination_exists(&file.1)? {
+                        existing.push(file.clone());
+                    }
+                }
+                Ok((!existing.is_empty()).then_some((KIND_FILES, existing)))
+            }
+        }
+    }
+
+    /// Labels that exist now when this is a set of files.
+    pub fn present_labels(&self) -> io::Result<Vec<String>> {
+        Ok(match self.entries()? {
+            Some((KIND_FILES, files)) => files.into_iter().map(|(label, _)| label).collect(),
+            _ => Vec::new(),
+        })
+    }
+
+    /// Fingerprint of the current contents, or `None` if there is no data.
+    pub fn digest(&self) -> io::Result<Option<String>> {
+        let Some((kind, files)) = self.entries()? else {
+            return Ok(None);
+        };
+        let mut hasher = Sha256::new();
+        hasher.update([kind]);
+        for (name, path) in files {
+            hasher.update((name.len() as u64).to_be_bytes());
+            hasher.update(name.as_bytes());
+            hasher.update(hash_file(&path)?);
+        }
+        Ok(Some(hex(&hasher.finalize())))
+    }
+
+    /// Send the data, returning how many listed files do not exist here.
+    pub fn send(&self, writer: &mut impl Write) -> Result<usize, TransferError> {
+        let entries = self
+            .entries()
+            .and_then(|entries| entries.ok_or_else(|| invalid("There is nothing to send")));
+        let (kind, files) = match entries {
+            Ok(entries) => entries,
+            Err(e) => {
+                let reason = e.to_string();
+                writer.write_all(&[KIND_FAILED])?;
+                write_header(writer, &reason)?;
+                writer.flush()?;
+                return Err(TransferError::Item(reason));
+            }
+        };
+        writer.write_all(&[kind])?;
+        if kind != KIND_FILE {
+            let names: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
+            write_header(writer, &names)?;
+        }
+        for (_, path) in &files {
+            send_file(writer, path)?;
+        }
+        writer.flush()?;
+        Ok(match self {
+            Self::Path(_) => 0,
+            Self::Files(listed) => listed.len() - files.len(),
+        })
+    }
+
+    /// Receive and verify the data in temporary storage without changing any destination.
+    pub fn receive(
+        &self,
+        reader: &mut impl Read,
+        temp_store: &Path,
+    ) -> Result<StagedData, TransferError> {
+        let mut kind = [0];
+        reader.read_exact(&mut kind)?;
+        let mut staged = StagedData {
+            dir: StagingDir::new(temp_store)?,
+            files: Vec::new(),
+            folder: None,
+            absent: Vec::new(),
+        };
+        match (kind[0], self) {
+            (KIND_FAILED, _) => return Err(TransferError::Item(read_header(reader)?)),
+            (KIND_FILE, Self::Path(path)) => staged.receive_file(reader, path.clone(), None)?,
+            (KIND_FOLDER, Self::Path(root)) => {
+                let relative = read_folder_entries(reader)?;
+                for path in &relative {
+                    let name = file_name(path)?;
+                    staged.receive_file(reader, root.join(path), Some(&name))?;
+                }
+                staged.folder = Some((root.clone(), relative));
+            }
+            (KIND_FILES, Self::Files(files)) => {
+                let labels: Vec<String> = read_header(reader)?;
+                let mut seen = HashSet::new();
+                for label in &labels {
+                    if !files.iter().any(|(known, _)| known == label) {
+                        return Err(invalid(format!("Unexpected file label: {label}")).into());
+                    }
+                    if !seen.insert(label) {
+                        return Err(invalid(format!("Duplicate file label: {label}")).into());
+                    }
+                }
+                if labels.is_empty() {
+                    return Err(invalid("Sender did not provide any files").into());
+                }
+                for label in &labels {
+                    for (_, path) in files.iter().filter(|(known, _)| known == label) {
+                        staged.receive_file(reader, path.clone(), None)?;
+                    }
+                }
+                staged.absent = files
+                    .iter()
+                    .filter(|(label, _)| !seen.contains(label))
+                    .map(|(_, path)| path.clone())
+                    .collect();
+            }
+            _ => return Err(invalid("Invalid transfer type").into()),
+        }
+        Ok(staged)
+    }
+}
+
+fn read_folder_entries(reader: &mut impl Read) -> io::Result<Vec<PathBuf>> {
     let entries: Vec<String> = read_header(reader)?;
     let mut seen = HashSet::new();
     let mut paths = Vec::with_capacity(entries.len());
@@ -325,124 +603,162 @@ pub fn receive_folder(
             return Err(invalid("Folder entries conflict"));
         }
     }
-
-    let staging = StagingDir::new(temp_store)?;
-    for path in &paths {
-        let name = file_name(path)?;
-        receive_to_staging(reader, &staging.0.join(path), Some(&name))?;
-    }
-    if paths.is_empty() {
-        ensure_folder_path(destination, Path::new(""))?;
-    }
-    for path in paths {
-        let target = ensure_folder_path(destination, &path)?;
-        install_file(&staging.0.join(&path), &target)?;
-    }
-    Ok(())
+    Ok(paths)
 }
 
-/// Local data for one game: a single file or folder, or a set of labelled files.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DataSource {
-    Path(PathBuf),
-    Files(Vec<(String, PathBuf)>),
+#[derive(Debug)]
+struct StagedFile {
+    path: PathBuf,
+    destination: PathBuf,
+    hash: [u8; 32],
 }
 
-impl DataSource {
-    /// Send the data, returning how many listed files do not exist here.
-    pub fn send(&self, writer: &mut impl Write) -> io::Result<usize> {
-        match self {
-            Self::Path(path) => send_data(writer, path).map(|()| 0),
-            Self::Files(files) => send_files(writer, files),
+/// Verified data in temporary storage, ready to install.
+#[derive(Debug)]
+pub struct StagedData {
+    dir: StagingDir,
+    files: Vec<StagedFile>,
+    /// Destination folder and the relative paths within it.
+    folder: Option<(PathBuf, Vec<PathBuf>)>,
+    /// Destinations of listed files that the sender does not have.
+    absent: Vec<PathBuf>,
+}
+
+impl StagedData {
+    /// How many listed files the sender did not have.
+    pub fn missing(&self) -> usize {
+        self.absent.len()
+    }
+
+    fn receive_file(
+        &mut self,
+        reader: &mut impl Read,
+        destination: PathBuf,
+        expected_name: Option<&str>,
+    ) -> io::Result<()> {
+        let path = self.dir.0.join(self.files.len().to_string());
+        let hash = receive_to_staging(reader, &path, expected_name)?;
+        self.files.push(StagedFile {
+            path,
+            destination,
+            hash,
+        });
+        Ok(())
+    }
+
+    /// Back up and replace the destinations, undoing every change if any of them fails.
+    /// Files the sender does not have are moved to the backup, so that an old save state
+    /// cannot be loaded over a newer save. Returns how many were moved.
+    pub fn install(self, backups: &BackupStore, id: &str) -> io::Result<usize> {
+        if let Some((root, relative)) = &self.folder {
+            if relative.is_empty() {
+                ensure_folder_path(root, Path::new(""))?;
+            }
+            for path in relative {
+                ensure_folder_path(root, path)?;
+            }
         }
-    }
-
-    /// Receive the data, returning how many listed files the sender did not have.
-    pub fn receive(&self, reader: &mut impl Read, temp_store: &Path) -> io::Result<usize> {
-        match self {
-            Self::Path(path) => receive_data(reader, path, temp_store).map(|()| 0),
-            Self::Files(files) => receive_files(reader, files, temp_store),
+        // Every step that is likely to fail happens before the first change.
+        let mut old = Vec::new();
+        let mut replacements = Vec::new();
+        for file in &self.files {
+            let exists = destination_exists(&file.destination)?;
+            if exists && hash_file(&file.destination)? == file.hash {
+                continue;
+            }
+            if exists {
+                old.push(file.destination.clone());
+            }
+            let parent = parent_dir(&file.destination);
+            fs::create_dir_all(parent)?;
+            let staging = StagingDir::new(parent)?;
+            copy_synced(&file.path, &staging.0.join("file"))?;
+            replacements.push((staging, file.destination.clone()));
         }
-    }
-}
-
-pub fn summary(count: usize, skipped: usize, missing: usize) -> String {
-    let mut message = format!("Synced {count} item(s); skipped {skipped}");
-    if missing > 0 {
-        message.push_str(&format!(
-            "; {missing} listed file(s) did not exist on the sender"
-        ));
-    }
-    message
-}
-
-/// Return the listed files that exist. Fails if none do, or if any is not a regular file.
-pub fn existing_files(files: &[(String, PathBuf)]) -> io::Result<Vec<&(String, PathBuf)>> {
-    let mut existing = Vec::with_capacity(files.len());
-    for file in files {
-        match check_regular_file(&file.1) {
-            Ok(()) => existing.push(file),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+        let mut removals = Vec::new();
+        for path in &self.absent {
+            if destination_exists(path)? {
+                old.push(path.clone());
+                removals.push(path.clone());
+            }
         }
-    }
-    if existing.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "None of the listed files exist",
-        ));
-    }
-    Ok(existing)
-}
+        let copies = backups.save(id, &old)?;
 
-/// Send a type marker and the labels of the files that exist, then each file.
-fn send_files(writer: &mut impl Write, files: &[(String, PathBuf)]) -> io::Result<usize> {
-    let existing = existing_files(files)?;
-    writer.write_all(&[2])?;
-    let labels: Vec<&str> = existing.iter().map(|(label, _)| label.as_str()).collect();
-    write_header(writer, &labels)?;
-    for (_, path) in &existing {
-        send_file(writer, path)?;
-    }
-    writer.flush()?;
-    Ok(files.len() - existing.len())
-}
-
-/// Stage every file before installing any, using this device's path for each label.
-fn receive_files(
-    reader: &mut impl Read,
-    files: &[(String, PathBuf)],
-    temp_store: &Path,
-) -> io::Result<usize> {
-    let mut kind = [0];
-    reader.read_exact(&mut kind)?;
-    if kind[0] != 2 {
-        return Err(invalid("Expected a set of files"));
-    }
-    let labels: Vec<String> = read_header(reader)?;
-    let mut seen = HashSet::new();
-    let mut destinations = Vec::with_capacity(labels.len());
-    for label in &labels {
-        let (_, path) = files
-            .iter()
-            .find(|(known, _)| known == label)
-            .ok_or_else(|| invalid(format!("Unexpected file label: {label}")))?;
-        if !seen.insert(label) {
-            return Err(invalid(format!("Duplicate file label: {label}")));
+        let mut changed: Vec<&Path> = Vec::new();
+        let result = (|| {
+            for (staging, destination) in &replacements {
+                fs::rename(staging.0.join("file"), destination)?;
+                changed.push(destination);
+            }
+            for path in &removals {
+                fs::remove_file(path)?;
+                changed.push(path);
+            }
+            Ok(())
+        })();
+        let mut error: Option<io::Error> = result.err();
+        if let Some(cause) = &error {
+            let mut message = format!("Could not replace files, so nothing was changed: {cause}");
+            for path in &changed {
+                let copy = old.iter().position(|o| o == path).map(|i| &copies[i]);
+                let undone = match copy {
+                    Some(copy) => restore(copy, path),
+                    None => fs::remove_file(path),
+                };
+                if let Err(e) = undone {
+                    message = format!(
+                        "Could not replace files ({cause}) or restore {} ({e}); backups are in {}",
+                        path.display(),
+                        backups.game_dir(id).display()
+                    );
+                }
+            }
+            error = Some(io::Error::new(cause.kind(), message));
         }
-        check_destination(path)?;
-        destinations.push(path);
+        for path in &changed {
+            sync_dir(parent_dir(path));
+        }
+        if let Some(error) = error {
+            return Err(error);
+        }
+        if let Err(e) = backups.prune(id) {
+            eprintln!("Could not remove old backups of {id}: {e}");
+        }
+        Ok(removals.len())
     }
-    if destinations.is_empty() {
-        return Err(invalid("Sender did not provide any files"));
-    }
-    let staging = StagingDir::new(temp_store)?;
-    let staged = |index: usize| staging.0.join(index.to_string());
-    for index in 0..destinations.len() {
-        receive_to_staging(reader, &staged(index), None)?;
-    }
-    for (index, destination) in destinations.iter().enumerate() {
-        install_file(&staged(index), destination)?;
-    }
-    Ok(files.len() - destinations.len())
+}
+
+fn restore(copy: &Path, destination: &Path) -> io::Result<()> {
+    let staging = StagingDir::new(parent_dir(destination))?;
+    let temporary = staging.0.join("file");
+    copy_synced(copy, &temporary)?;
+    fs::rename(temporary, destination)
+}
+
+/// A comparable form of a path that may not exist yet. Ignores case, as SD cards and Windows do.
+fn path_key(path: &Path) -> PathBuf {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let resolved = absolute
+        .ancestors()
+        .find_map(|ancestor| {
+            let base = fs::canonicalize(ancestor).ok()?;
+            Some(match absolute.strip_prefix(ancestor) {
+                Ok(rest) if !rest.as_os_str().is_empty() => base.join(rest),
+                _ => base,
+            })
+        })
+        .unwrap_or(absolute);
+    PathBuf::from(resolved.to_string_lossy().to_lowercase())
+}
+
+/// Whether two paths are the same, or one is a folder containing the other.
+pub fn paths_overlap(a: &Path, b: &Path) -> bool {
+    let (a, b) = (path_key(a), path_key(b));
+    a.starts_with(&b) || b.starts_with(&a)
+}
+
+pub fn sources_overlap(a: &DataSource, b: &DataSource) -> bool {
+    a.paths()
+        .iter()
+        .any(|a| b.paths().iter().any(|b| paths_overlap(a, b)))
 }

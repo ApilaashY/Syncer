@@ -18,7 +18,8 @@ end-to-end on a Miyoo Mini+.
     testing from a computer without a handheld.
   - [`src/onion_picker.rs`](client-app/src/onion_picker.rs): OnionOS path picker.
 - [`src/transfer.rs`](src/transfer.rs): shared file and folder transfer protocol.
-- [`src/protocol.rs`](src/protocol.rs): game-plan negotiation protocol.
+- [`src/protocol.rs`](src/protocol.rs): messages used to agree on a sync and confirm it.
+- [`src/session.rs`](src/session.rs): transfer loop shared by both devices.
 - [`server-app/`](server-app/): Tauri desktop application.
   - [`src/App.tsx`](server-app/src/App.tsx): React interface and saved games list.
   - [`src-tauri/src/lib.rs`](server-app/src-tauri/src/lib.rs): Tauri commands
@@ -147,10 +148,27 @@ Existing games without IDs must be assigned one before syncing.
 To sync a save with its save states and screenshots, select **Multiple files**
 when adding a game, or use **Edit files** on an existing one. Each file gets a
 label. The client asks for its own path for each label once, suggesting names
-that match the first file you choose. Listed files that do not exist on the
-sending device are skipped and counted in the result, but at least one must
-exist. Skipped files are left unchanged on the receiving device, so an old save
-state can remain next to a newer save.
+that match the first file you choose. Listed files do not all need to exist on the
+sending device, but at least one must. If only the receiving device has a file,
+it is moved to that device's backup, so that an old save state is not loaded
+over a newer save. The desktop app asks before doing this.
+
+Before replacing data that has changed since the last sync, or that has never
+been synced, the desktop app asks which games to replace. The rest are skipped.
+Directions reset after each sync. Two games cannot use the same file or
+overlapping folders.
+
+### Restore a backup
+
+Files are copied to a backup before they are replaced or removed. Each device
+keeps the last 10 backups of each game:
+
+- Laptop: `backups` next to `games.json` in the app-data directory.
+- Miyoo and text client: `backups` next to the client's `config.json`.
+
+Each game has a folder of numbered backups, where the highest number is the
+newest. To restore one, close the emulator and copy its files back to the
+`original` paths listed in `backup.json`.
 
 On OnionOS, the picker uses the system terminal and selection menu. Navigate
 with the D-pad and A; START cancels. Choose an existing file or folder, or
@@ -210,27 +228,33 @@ local path. The text client does not read `syncer.conf`.
 
 ## How synchronization works
 
-The server sends a versioned, length-prefixed JSON game plan with each ID,
-direction, and available file or folder metadata. The client resolves or
-prompts for each ID, then sends a length-prefixed acceptance list. Both sides
-skip declined items and transfer the remaining items in order. The server
-waits for the user's response before starting transfers. Client-only IDs are
-not advertised to the desktop.
+Both sides exchange length-prefixed JSON messages:
+
+1. The server sends a versioned plan with each ID, direction, and available file
+   or folder metadata.
+2. The client resolves or prompts for each ID, then replies for each item with
+   whether it can sync it, a reason if not, and a fingerprint of its data. A
+   problem with one game does not stop the others.
+3. The server compares both fingerprints with those from the last sync, asks the
+   user about any conflicts, and sends the final decision.
+4. The approved items transfer in order. After each one, the receiver confirms
+   that it is stored, or reports why it could not be. A busy receiver sends
+   keep-alive messages meanwhile.
+5. The server confirms that it has seen every result. Only then does the client
+   disconnect and stop Tailscale.
 
 This changes the wire protocol: rebuild and update both the client and server
 together. Older versions cannot sync with this version.
 
 For each item, the sender writes a type byte (`0` for file, `1` for folder,
-`2` for a set of files). A set is followed by a length-prefixed JSON array of
-the labels being sent, then each file in that order. The receiver stores each
-one at its own path for that label.
-A folder is followed by a length-prefixed JSON array of relative file paths,
-then each file in that order. Each file starts with a length-prefixed JSON
-object with `name`, `chunks`, and `size` (bytes), followed by exactly `size`
-raw bytes. The chunk size is 4096 bytes; `chunks` is the ceiling of size
-divided by 4096. Length prefixes are unsigned four-byte big-endian byte counts;
-each JSON header is limited to 1 MiB. Empty folders are supported, but empty
-subdirectories and symlinks are not transferred.
+`2` for a set of files, `255` for a failure followed by its reason). A folder or
+set is followed by a length-prefixed JSON array of relative paths or labels,
+then each file in that order. Each file is a length-prefixed JSON object with
+`name`, `chunks`, and `size` (bytes), then exactly `size` raw bytes, then their
+32-byte SHA-256 hash. The chunk size is 4096 bytes; `chunks` is the ceiling of
+size divided by 4096. Length prefixes are unsigned four-byte big-endian byte
+counts; each JSON value is limited to 1 MiB. Empty folders are supported, but
+empty subdirectories and symlinks are not transferred.
 
 Both sides can use `syncer_client::transfer` from the root package. For example,
 the Tauri Rust manifest can add:
@@ -240,26 +264,22 @@ syncer_client = { package = "syncer", path = "../.." }
 ```
 
 The handheld stages incoming files in `tmp-store`; the desktop uses its
-application cache directory. A folder or set of files is fully received before
-any of its files are installed; files that were not sent remain untouched. Each completed file is copied to a temporary
-location next to its destination and renamed into place, allowing `tmp-store`
-to be on a different filesystem. A failure during the merge can leave some
-files updated, so replacing a folder or set as a whole is not atomic.
-The transfer protocol does not currently acknowledge successful installation
-to the sender.
+application cache directory. Every file in an item is received and verified
+before anything is replaced. The old files are then backed up, and the new ones
+are written to disk next to their destinations and renamed into place. If any
+of them cannot be replaced, the others are put back. Losing power in the middle
+of the renames can still leave some files updated, in which case the previous
+versions are in the backup. Folder syncs keep files that were not sent.
 
 ## Current limitations and safety
 
-- This is a prototype, not a backup system. There is no conflict resolution,
-  version history, resume, or post-transfer hash
-  verification. A success message does not guarantee both ends verified the
-  saved file. Keep separate backups.
-- Syncing in the wrong direction can overwrite a newer save. The app does not
-  compare timestamps or make a backup before replacing files.
-- If a saved ID on the client points to a missing file that it should send, or
-  to the wrong type (file or folder), the whole sync fails before any transfer
-  starts. Fix the path in the client's `config.json`, or choose **Do Nothing**
-  for that game.
+- This is a prototype. The built-in backups are on the same device as the saves,
+  so keep separate copies too.
+- Close the emulator on both devices before syncing. An emulator that is still
+  running can write its own copy over the synced save when it closes.
+- If a connection drops without closing, either device can wait for a long time,
+  and there is no cancel button yet. Restart the app on both devices.
+- A saved client path can only be changed by editing the client's `config.json`.
 - The server listens only on its Tailscale IPv4 address, but the protocol
   itself has no authentication or encryption. Any peer permitted by your
   Tailscale access rules to reach port 7878 can connect; use a trusted tailnet

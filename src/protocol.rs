@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::io::{self, Read, Write};
 
 const MAX_FRAME_SIZE: usize = 1024 * 1024;
-pub const VERSION: u8 = 3;
+pub const VERSION: u8 = 4;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -37,10 +37,71 @@ pub struct GamePlan {
     pub items: Vec<PlanItem>,
 }
 
+/// The client's answer for one planned item, describing its current data.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct ItemReply {
+    pub accepted: bool,
+    /// Why the item cannot be synced. `None` if the user chose to skip it.
+    pub reason: Option<String>,
+    /// Fingerprint of the client's data, or `None` if it does not exist.
+    pub digest: Option<String>,
+    /// Labels that exist on the client when the item is a set of files.
+    #[serde(default)]
+    pub present: Vec<String>,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct PlanResponse {
     pub version: u8,
-    pub accepted: Vec<bool>,
+    pub items: Vec<ItemReply>,
+}
+
+/// Sent by the receiver once an item is safely stored, or could not be.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ItemResult {
+    pub error: Option<String>,
+    /// Fingerprint of the receiver's data after installing.
+    pub digest: Option<String>,
+    /// Old files moved to the backup because the sender does not have them.
+    pub moved: usize,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Message {
+    Plan(GamePlan),
+    Response(PlanResponse),
+    /// Whether to transfer each planned item, sent once conflicts are resolved.
+    Decision(Vec<bool>),
+    Result(ItemResult),
+    /// The server has seen every result, so the client may disconnect.
+    Done,
+    /// Ignored by the reader. Shows that a busy peer is still alive.
+    KeepAlive,
+}
+
+pub fn write_message(writer: &mut impl Write, message: &Message) -> io::Result<()> {
+    write_frame(writer, message)
+}
+
+/// Read the next message other than `KeepAlive`.
+pub fn read_message(reader: &mut impl Read) -> io::Result<Message> {
+    loop {
+        match read_frame(reader) {
+            Ok(Message::KeepAlive) => {}
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!("Unexpected message; update Syncer on both devices ({e})"),
+                ));
+            }
+            result => return result,
+        }
+    }
+}
+
+pub fn unexpected_message() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "Unexpected message order")
 }
 
 pub fn write_frame(writer: &mut impl Write, value: &impl Serialize) -> io::Result<()> {

@@ -3,3 +3,4 @@
 *.test
 client/*
 server/*
+client-app/src/backups/

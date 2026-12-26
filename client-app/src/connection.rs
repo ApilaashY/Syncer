@@ -1,19 +1,18 @@
-use crate::protocol::{self, DataKind, GamePlan, PlanItem, PlanResponse};
-use crate::transfer::{self, DataSource};
+use crate::protocol::{self, DataKind, GamePlan, ItemReply, Message, PlanItem, PlanResponse};
+use crate::session::{self, Job, Report};
+use crate::transfer::{self, BackupStore, DataSource};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 const DEFAULT_PORT: u16 = 7878;
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
 const CONFIG_JSON: &str = include_str!("config.json");
-static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Deserialize, Serialize)]
 pub struct ClientConfig {
@@ -133,40 +132,22 @@ impl ClientConfig {
         result
     }
 
+    /// Paths used by every game other than this one.
+    fn other_paths(&self, file_id: &str) -> Vec<PathBuf> {
+        self.saves
+            .iter()
+            .filter(|save| save.file_id != file_id)
+            .flat_map(|save| {
+                let single = save.store_url.iter().filter(|_| save.files.is_empty());
+                save.files.values().chain(single).map(PathBuf::from)
+            })
+            .collect()
+    }
+
     fn save(&self, path: &Path) -> io::Result<()> {
         self.validate()?;
         let data = serde_json::to_vec_pretty(self).map_err(io::Error::other)?;
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        fs::create_dir_all(parent)?;
-        let (temporary, mut file) = loop {
-            let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-            let temporary = parent.join(format!(".syncer-config-{}-{id}.tmp", std::process::id()));
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temporary)
-            {
-                Ok(file) => break (temporary, file),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(error),
-            }
-        };
-        let result = (|| {
-            file.write_all(&data)?;
-            file.flush()?;
-            drop(file);
-            fs::rename(&temporary, path)
-        })();
-        if let Err(error) = result {
-            if let Err(cleanup) = fs::remove_file(&temporary) {
-                eprintln!("Failed to remove {}: {cleanup}", temporary.display());
-            }
-            return Err(error);
-        }
-        Ok(())
+        transfer::write_atomic(path, &data)
     }
 }
 
@@ -221,7 +202,7 @@ pub struct PathRequest {
     pub name: Option<String>,
     /// Suggested folder to start browsing in.
     pub start: Option<PathBuf>,
-    /// Paths already used by other files in the set.
+    /// Paths already used by other files or games.
     pub taken: Vec<PathBuf>,
 }
 
@@ -244,8 +225,11 @@ pub fn validate_mapping(request: &PathRequest, path: &Path) -> io::Result<()> {
     if path.as_os_str().is_empty() {
         return Err(invalid("Path cannot be empty"));
     }
-    if request.taken.iter().any(|taken| taken == path) {
-        return Err(invalid("Path is already used by another file in this game"));
+    if request
+        .taken
+        .iter()
+        .any(|taken| transfer::paths_overlap(taken, path)) {
+        return Err(invalid("Path is already used by another synced file or folder"));
     }
     // Files in a set are optional, so an auto save may not exist yet.
     let may_be_missing = !request.client_sends || request.label.is_some();
@@ -306,6 +290,7 @@ fn suggest_name(known: &[(String, String)], name: &str) -> String {
 fn resolve_files(
     item: &PlanItem,
     save: Option<&Save>,
+    others: Vec<PathBuf>,
     choose: &mut impl FnMut(&PathRequest) -> io::Result<Option<PathBuf>>,
 ) -> io::Result<Option<(DataSource, bool)>> {
     let file_name = |path: &Path| Some(path.file_name()?.to_str()?.to_owned());
@@ -337,6 +322,7 @@ fn resolve_files(
             known.extend(item.files.iter().map(|f| (f.name.clone(), name.clone())));
         }
     }
+    request.taken.extend(others);
     let mut changed = false;
     for (file, slot) in item.files.iter().zip(&mut paths) {
         if slot.is_some() {
@@ -364,30 +350,17 @@ fn resolve_files(
         .map(|file| file.label.clone())
         .zip(paths.into_iter().flatten())
         .collect();
-    if item.client_sends {
-        transfer::existing_files(&files)
-            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", item.file_id)))?;
-    }
     Ok(Some((DataSource::Files(files), changed)))
 }
 
-pub fn sync(
-    stream: &mut TcpStream,
-    config_path: &Path,
-    config: &mut ClientConfig,
-    mut choose: impl FnMut(&PathRequest) -> io::Result<Option<PathBuf>>,
-) -> io::Result<String> {
-    let timeout = stream.read_timeout()?;
-    stream.set_read_timeout(None)?;
-    let result: io::Result<GamePlan> = protocol::read_frame(stream);
-    stream.set_read_timeout(timeout)?;
-    let game_plan = result?;
-    if game_plan.version != protocol::VERSION {
-        return Err(invalid("Unsupported sync protocol version"));
+fn validate_plan(plan: &GamePlan) -> io::Result<()> {
+    if plan.version != protocol::VERSION {
+        return Err(invalid(
+            "Unsupported sync protocol version; update Syncer on both devices",
+        ));
     }
-    config.validate()?;
     let mut ids = HashSet::new();
-    for item in &game_plan.items {
+    for item in &plan.items {
         if item.file_id.is_empty() || !ids.insert(&item.file_id) {
             return Err(invalid("Game plan contains invalid or duplicate IDs"));
         }
@@ -411,57 +384,168 @@ pub fn sync(
             validate_name(name)?;
         }
     }
+    Ok(())
+}
 
-    let mut paths = Vec::with_capacity(game_plan.items.len());
-    for item in &game_plan.items {
-        let save = config.find(&item.file_id);
-        let resolved = if item.files.is_empty() {
-            let request = PathRequest::from(item);
-            match save.and_then(|save| save.store_url.as_ref()) {
-                Some(path) => {
-                    let path = PathBuf::from(path);
-                    validate_mapping(&request, &path)?;
-                    Some((DataSource::Path(path), false))
-                }
-                None => match choose(&request)? {
+/// Find this device's data for an item, asking for and saving any unknown paths.
+/// Returns `None` if the user skips it.
+fn resolve_item(
+    item: &PlanItem,
+    config_path: &Path,
+    config: &mut ClientConfig,
+    choose: &mut impl FnMut(&PathRequest) -> io::Result<Option<PathBuf>>,
+) -> io::Result<Option<DataSource>> {
+    let save = config.find(&item.file_id);
+    let others = config.other_paths(&item.file_id);
+    let resolved = if item.files.is_empty() {
+        let mut request = PathRequest::from(item);
+        match save.and_then(|save| save.store_url.as_ref()) {
+            Some(path) => {
+                let path = PathBuf::from(path);
+                validate_mapping(&request, &path)
+                    .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+                Some((DataSource::Path(path), false))
+            }
+            None => {
+                request.taken = others;
+                match choose(&request)? {
                     Some(path) => {
                         validate_mapping(&request, &path)?;
                         Some((DataSource::Path(path), true))
                     }
                     None => None,
-                },
+                }
             }
-        } else {
-            resolve_files(item, save, &mut choose)?
-        };
-        if let Some((source, true)) = &resolved {
-            config.set_mapping(config_path, &item.file_id, source)?;
         }
-        paths.push(resolved.map(|(source, _)| source));
+    } else {
+        resolve_files(item, save, others, choose)?
+    };
+    let Some((source, changed)) = resolved else {
+        return Ok(None);
+    };
+    if changed {
+        config.set_mapping(config_path, &item.file_id, &source)?;
     }
-    let accepted: Vec<bool> = paths.iter().map(Option::is_some).collect();
-    protocol::write_frame(
-        stream,
-        &PlanResponse {
-            version: protocol::VERSION,
-            accepted,
-        },
-    )?;
-    let mut count = 0;
-    let mut missing = 0;
-    for (item, path) in game_plan.items.iter().zip(paths) {
-        if let Some(path) = path {
-            missing += if item.client_sends {
-                path.send(stream)?
-            } else {
-                path.receive(stream, Path::new(&config.tmp_store))?
+    Ok(Some(source))
+}
+
+fn describe(item: &PlanItem, source: &DataSource) -> io::Result<ItemReply> {
+    let digest = source.digest()?;
+    if item.client_sends && digest.is_none() {
+        return Err(invalid("None of its files exist on this device"));
+    }
+    Ok(ItemReply {
+        accepted: true,
+        reason: None,
+        digest,
+        present: source.present_labels()?,
+    })
+}
+
+/// Wait without a time limit, because the other side may be waiting for its user.
+fn wait_for_message(stream: &mut TcpStream) -> io::Result<Message> {
+    let timeout = stream.read_timeout()?;
+    stream.set_read_timeout(None)?;
+    let result = protocol::read_message(stream);
+    stream.set_read_timeout(timeout)?;
+    result
+}
+
+pub fn sync(
+    stream: &mut TcpStream,
+    config_path: &Path,
+    config: &mut ClientConfig,
+    mut choose: impl FnMut(&PathRequest) -> io::Result<Option<PathBuf>>,
+) -> io::Result<Report> {
+    let Message::Plan(plan) = wait_for_message(stream)? else {
+        return Err(protocol::unexpected_message());
+    };
+    validate_plan(&plan)?;
+    config.validate()?;
+
+    // A problem with one game is reported to the server without stopping the others.
+    let mut sources: Vec<Option<DataSource>> = Vec::with_capacity(plan.items.len());
+    let mut replies = Vec::with_capacity(plan.items.len());
+    for item in &plan.items {
+        let result = resolve_item(item, config_path, config, &mut choose).and_then(|source| {
+            let Some(source) = source else {
+                return Ok((None, ItemReply::default()));
             };
-            count += 1;
+            let clash = sources
+                .iter()
+                .zip(&plan.items)
+                .find(|(other, _)| {
+                    other
+                        .as_ref()
+                        .is_some_and(|other| transfer::sources_overlap(other, &source))
+                })
+                .map(|(_, other)| &other.file_id);
+            if let Some(other) = clash {
+                return Err(invalid(format!(
+                    "It uses the same location on this device as {other}"
+                )));
+            }
+            let reply = describe(item, &source)?;
+            Ok((Some(source), reply))
+        });
+        let (source, reply) = result.unwrap_or_else(|e| {
+            let reply = ItemReply {
+                reason: Some(e.to_string()),
+                ..Default::default()
+            };
+            (None, reply)
+        });
+        sources.push(source);
+        replies.push(reply);
+    }
+    protocol::write_message(
+        stream,
+        &Message::Response(PlanResponse {
+            version: protocol::VERSION,
+            items: replies.clone(),
+        }),
+    )?;
+    let Message::Decision(decision) = wait_for_message(stream)? else {
+        return Err(protocol::unexpected_message());
+    };
+    if decision.len() != plan.items.len() {
+        return Err(invalid("Invalid sync decision"));
+    }
+
+    let mut report = Report::default();
+    let mut jobs = Vec::new();
+    for (((item, source), reply), proceed) in
+        plan.items.iter().zip(&sources).zip(&replies).zip(decision)
+    {
+        match source {
+            Some(source) if proceed => jobs.push(Job {
+                id: &item.file_id,
+                sending: item.client_sends,
+                source,
+            }),
+            Some(_) => report.skip(&item.file_id, Some("declined on the laptop")),
+            None if proceed => return Err(invalid("Invalid sync decision")),
+            None => report.skip(&item.file_id, reply.reason.as_deref()),
         }
     }
-    Ok(transfer::summary(
-        count,
-        game_plan.items.len() - count,
-        missing,
-    ))
+    let parent = config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let backups = BackupStore::new(parent.join("backups"));
+    let connected = session::run_jobs(
+        stream,
+        &jobs,
+        Path::new(&config.tmp_store),
+        &backups,
+        &mut report,
+        |_, _| {},
+    );
+    // Stay connected until the laptop has seen every confirmation.
+    if connected && !matches!(protocol::read_message(stream), Ok(Message::Done)) {
+        report
+            .notes
+            .push("The laptop may not have received the final confirmation".into());
+    }
+    Ok(report)
 }
