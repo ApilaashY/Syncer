@@ -194,11 +194,7 @@ fn collect_files(root: &Path, dir: &Path, files: &mut Vec<String>) -> io::Result
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         // Skip files left behind if Syncer was interrupted.
-        if entry
-            .file_name()
-            .to_string_lossy()
-            .starts_with(TEMP_PREFIX)
-        {
+        if entry.file_name().to_string_lossy().starts_with(TEMP_PREFIX) {
             continue;
         }
         let path = entry.path();
@@ -687,11 +683,12 @@ impl StagedData {
         let mut changed: Vec<&Path> = Vec::new();
         let result = (|| {
             for (staging, destination) in &replacements {
-                fs::rename(staging.0.join("file"), destination)?;
+                fs::rename(staging.0.join("file"), destination)
+                    .map_err(|e| explain_in_use(e, destination))?;
                 changed.push(destination);
             }
             for path in &removals {
-                fs::remove_file(path)?;
+                fs::remove_file(path).map_err(|e| explain_in_use(e, path))?;
                 changed.push(path);
             }
             Ok(())
@@ -728,6 +725,21 @@ impl StagedData {
     }
 }
 
+/// Windows does not allow replacing a file that another program has open, and reports it
+/// as "Access is denied" or a sharing violation.
+fn explain_in_use(error: io::Error, path: &Path) -> io::Error {
+    if !cfg!(windows) || !matches!(error.raw_os_error(), Some(5 | 32)) {
+        return error;
+    }
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    io::Error::new(
+        error.kind(),
+        format!(
+            "{name} is probably open in another program. Close the emulator and sync again ({error})"
+        ),
+    )
+}
+
 fn restore(copy: &Path, destination: &Path) -> io::Result<()> {
     let staging = StagingDir::new(parent_dir(destination))?;
     let temporary = staging.0.join("file");
@@ -761,4 +773,42 @@ pub fn sources_overlap(a: &DataSource, b: &DataSource) -> bool {
     a.paths()
         .iter()
         .any(|a| b.paths().iter().any(|b| paths_overlap(a, b)))
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    #[test]
+    fn a_file_open_in_an_emulator_is_kept_and_explained() {
+        let dir = std::env::temp_dir().join(format!("syncer-in-use-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (new, save) = (dir.join("new.sav"), dir.join("game.sav"));
+        fs::write(&new, "new").unwrap();
+        fs::write(&save, "old").unwrap();
+        let mut data = Vec::new();
+        DataSource::Path(new).send(&mut data).unwrap();
+        let install = || {
+            DataSource::Path(save.clone())
+                .receive(&mut data.as_slice(), &dir.join("temp"))
+                .unwrap()
+                .install(&BackupStore::new(dir.join("backups")), "game")
+        };
+
+        // Share reading and writing, but not deleting, as most programs do.
+        let emulator = OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(&save)
+            .unwrap();
+        let error = install().unwrap_err().to_string();
+        assert!(error.contains("game.sav is probably open"), "{error}");
+        assert_eq!(fs::read(&save).unwrap(), b"old");
+
+        drop(emulator);
+        install().unwrap();
+        assert_eq!(fs::read(&save).unwrap(), b"new");
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }
