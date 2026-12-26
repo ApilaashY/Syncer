@@ -43,9 +43,8 @@ end-to-end on a Miyoo Mini+.
   start the Tailscale service separately. The text client does not run
   Tailscale commands.
 - A way to build and run a Rust executable compatible with the Miyoo's actual
-  CPU, operating system, ABI, and libraries. The repository sets a linker for
-  one ARM target (see [Build for the handheld](#build-for-the-handheld)), but
-  does not include a toolchain or deployment scripts. A desktop build cannot
+  CPU, operating system, ABI, and libraries. See
+  [Build for the handheld](#build-for-the-handheld). A desktop build cannot
   simply be copied to the handheld.
 - Network/firewall and Tailscale access rules that allow the client to reach
   TCP port `7878` on the laptop.
@@ -218,20 +217,19 @@ server.
 
 ### Build for the handheld
 
-[`.cargo/config.toml`](.cargo/config.toml) sets `arm-linux-gnueabihf-gcc` as the
-linker for the `armv7-unknown-linux-gnueabihf` target. Install that
-cross-compiler and make sure it is on your `PATH`, then run from the repository
-root:
+On Windows, run [`build-miyoo.cmd`](build-miyoo.cmd). It installs the Rust target
+if needed and builds the client. On other systems, run the same commands from the
+repository root:
 
 ```sh
-rustup target add armv7-unknown-linux-gnueabihf
-cargo build --release --bin client --target armv7-unknown-linux-gnueabihf
+rustup target add armv7-unknown-linux-musleabihf
+cargo build --release --bin client --target armv7-unknown-linux-musleabihf
 ```
 
 The executable is written to
-`target/armv7-unknown-linux-gnueabihf/release/client`. The toolchain's glibc
-must be compatible with the version on the handheld. Deploy the executable and
-config using your device's normal app installation method.
+`target/armv7-unknown-linux-musleabihf/release/client`. It includes the libraries
+it needs, so it does not depend on the versions installed on the handheld, and no
+separate cross-compiler is required. Copy it and the config to the handheld.
 
 ### Test with the text client
 
