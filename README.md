@@ -19,7 +19,9 @@ end-to-end on a Miyoo Mini+.
   - [`src/onion_picker.rs`](client-app/src/onion_picker.rs): OnionOS path picker.
 - [`src/transfer.rs`](src/transfer.rs): shared file and folder transfer protocol.
 - [`src/protocol.rs`](src/protocol.rs): messages used to agree on a sync and confirm it.
-- [`src/session.rs`](src/session.rs): transfer loop shared by both devices.
+- [`src/session.rs`](src/session.rs): transfer loop and keep-alive signals shared by
+  both devices.
+- [`src/command.rs`](src/command.rs): runs Tailscale commands with a time limit.
 - [`server-app/`](server-app/): Tauri desktop application.
   - [`src/App.tsx`](server-app/src/App.tsx): React interface and saved games list.
   - [`src-tauri/src/lib.rs`](server-app/src-tauri/src/lib.rs): Tauri commands
@@ -170,6 +172,11 @@ Each game has a folder of numbered backups, where the highest number is the
 newest. To restore one, close the emulator and copy its files back to the
 `original` paths listed in `backup.json`.
 
+To stop a sync, click **Cancel** in the desktop app. On the handheld, press B
+while it is waiting for the laptop. If either device stops responding for 15
+seconds, the other one gives up and reports it. The client keeps trying to
+connect for 45 seconds, and gives Tailscale 60 seconds to start.
+
 On OnionOS, the picker uses the system terminal and selection menu. Navigate
 with the D-pad and A; START cancels. Choose an existing file or folder, or
 for an incoming item choose the suggested name inside the current folder.
@@ -238,10 +245,12 @@ Both sides exchange length-prefixed JSON messages:
 3. The server compares both fingerprints with those from the last sync, asks the
    user about any conflicts, and sends the final decision.
 4. The approved items transfer in order. After each one, the receiver confirms
-   that it is stored, or reports why it could not be. A busy receiver sends
-   keep-alive messages meanwhile.
+   that it is stored, or reports why it could not be.
 5. The server confirms that it has seen every result. Only then does the client
    disconnect and stop Tailscale.
+
+Whenever one side is waiting, the other sends a keep-alive message every four
+seconds, so a lost connection is noticed while the user is still choosing.
 
 This changes the wire protocol: rebuild and update both the client and server
 together. Older versions cannot sync with this version.
@@ -277,8 +286,6 @@ versions are in the backup. Folder syncs keep files that were not sent.
   so keep separate copies too.
 - Close the emulator on both devices before syncing. An emulator that is still
   running can write its own copy over the synced save when it closes.
-- If a connection drops without closing, either device can wait for a long time,
-  and there is no cancel button yet. Restart the app on both devices.
 - A saved client path can only be changed by editing the client's `config.json`.
 - The server listens only on its Tailscale IPv4 address, but the protocol
   itself has no authentication or encryption. Any peer permitted by your

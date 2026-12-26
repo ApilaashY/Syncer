@@ -78,8 +78,8 @@ fn run() -> Result<bool, String> {
         .map_err(|error| format!("Could not load {}: {error}", config_path.display()))?;
     let target = config.target().map_err(|e| e.to_string())?.to_string();
     println!("Connecting to {target}...");
-    let mut stream = connection::connect(&target).map_err(|e| format!("Connect failed: {e}"))?;
-    println!("Syncing...");
+    let mut stream = connection::connect_with_retry(&target, connection::CONNECT_LIMIT).map_err(|e| format!("Connect failed: {e}"))?;
+    println!("Connected. Start the sync on the laptop.");
     let result = connection::sync(&mut stream, &config_path, &mut config, choose_mapping)
         .map_err(|e| format!("Transfer failed: {e}"))?;
     println!("{result}");

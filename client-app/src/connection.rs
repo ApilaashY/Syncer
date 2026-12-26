@@ -1,5 +1,6 @@
+use crate::command;
 use crate::protocol::{self, DataKind, GamePlan, ItemReply, Message, PlanItem, PlanResponse};
-use crate::session::{self, Job, Report};
+use crate::session::{self, Heartbeat, Job, Report};
 use crate::transfer::{self, BackupStore, DataSource};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -7,11 +8,16 @@ use std::fs;
 use std::io;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 const DEFAULT_PORT: u16 = 7878;
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const RETRY_DELAY: Duration = Duration::from_secs(2);
+const TAILSCALE_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long to keep trying to reach the laptop.
+pub const CONNECT_LIMIT: Duration = Duration::from_secs(45);
 const CONFIG_JSON: &str = include_str!("config.json");
 
 #[derive(Deserialize, Serialize)]
@@ -156,14 +162,23 @@ fn invalid(message: impl Into<String>) -> io::Error {
 }
 
 pub fn tailscale(bin: &str, arg: &str) -> Result<(), String> {
-    let out = Command::new(bin)
-        .arg(arg)
-        .output()
-        .map_err(|e| format!("cannot run {bin}: {e}"))?;
-    if out.status.success() {
+    let output = command::run(bin, &[arg], TAILSCALE_TIMEOUT)?;
+    if output.status.success() {
         Ok(())
     } else {
-        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+        Err(command::output_text(&output))
+    }
+}
+
+/// Keep trying to connect, because the network may need a moment after Tailscale starts.
+pub fn connect_with_retry(target: &str, limit: Duration) -> Result<TcpStream, String> {
+    let deadline = Instant::now() + limit;
+    loop {
+        match connect(target) {
+            Ok(stream) => return Ok(stream),
+            Err(error) if Instant::now() + RETRY_DELAY >= deadline => return Err(error),
+            Err(_) => thread::sleep(RETRY_DELAY),
+        }
     }
 }
 
@@ -178,7 +193,7 @@ pub fn connect(target: &str) -> Result<TcpStream, String> {
         .map_err(|e| format!("bad TARGET: {e}"))?
         .next()
         .ok_or("TARGET did not resolve")?;
-    let stream = TcpStream::connect_timeout(&addr, IO_TIMEOUT).map_err(|e| e.to_string())?;
+    let stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).map_err(|e| e.to_string())?;
     stream
         .set_read_timeout(Some(IO_TIMEOUT))
         .map_err(|e| e.to_string())?;
@@ -442,26 +457,35 @@ fn describe(item: &PlanItem, source: &DataSource) -> io::Result<ItemReply> {
     })
 }
 
-/// Wait without a time limit, because the other side may be waiting for its user.
-fn wait_for_message(stream: &mut TcpStream) -> io::Result<Message> {
-    let timeout = stream.read_timeout()?;
-    stream.set_read_timeout(None)?;
-    let result = protocol::read_message(stream);
-    stream.set_read_timeout(timeout)?;
-    result
+/// Wait for the user to start a sync on the laptop.
+pub fn wait_for_plan(stream: &mut TcpStream) -> io::Result<GamePlan> {
+    let Message::Plan(plan) = protocol::read_message(stream)? else {
+        return Err(protocol::unexpected_message());
+    };
+    validate_plan(&plan)?;
+    Ok(plan)
 }
 
 pub fn sync(
     stream: &mut TcpStream,
     config_path: &Path,
     config: &mut ClientConfig,
+    choose: impl FnMut(&PathRequest) -> io::Result<Option<PathBuf>>,
+) -> io::Result<Report> {
+    let plan = wait_for_plan(stream)?;
+    run_plan(stream, &plan, config_path, config, choose)
+}
+
+pub fn run_plan(
+    stream: &mut TcpStream,
+    plan: &GamePlan,
+    config_path: &Path,
+    config: &mut ClientConfig,
     mut choose: impl FnMut(&PathRequest) -> io::Result<Option<PathBuf>>,
 ) -> io::Result<Report> {
-    let Message::Plan(plan) = wait_for_message(stream)? else {
-        return Err(protocol::unexpected_message());
-    };
-    validate_plan(&plan)?;
     config.validate()?;
+    // The user may take a while to choose paths, and large folders take time to read.
+    let heartbeat = Heartbeat::start(stream)?;
 
     // A problem with one game is reported to the server without stopping the others.
     let mut sources: Vec<Option<DataSource>> = Vec::with_capacity(plan.items.len());
@@ -498,6 +522,7 @@ pub fn sync(
         sources.push(source);
         replies.push(reply);
     }
+    drop(heartbeat);
     protocol::write_message(
         stream,
         &Message::Response(PlanResponse {
@@ -505,7 +530,7 @@ pub fn sync(
             items: replies.clone(),
         }),
     )?;
-    let Message::Decision(decision) = wait_for_message(stream)? else {
+    let Message::Decision(decision) = protocol::read_message(stream)? else {
         return Err(protocol::unexpected_message());
     };
     if decision.len() != plan.items.len() {

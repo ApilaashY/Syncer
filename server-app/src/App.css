@@ -247,6 +247,12 @@ h2 {
   overflow-wrap: anywhere;
 }
 
+.footer > .sync-actions {
+  display: flex;
+  flex-shrink: 0;
+  gap: 0.6rem;
+}
+
 .sync-button {
   min-width: 8rem;
 }

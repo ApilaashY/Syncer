@@ -1,21 +1,25 @@
 use crate::history::{self, Conflict, History, LastSync, find_conflict};
 use serde::{Deserialize, Serialize};
-use std::io::{self, Read};
-use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
+use std::io;
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::Output;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+use syncer_client::command;
 use syncer_client::protocol::{self, GamePlan, Message};
-use syncer_client::session::{self, Job, Report};
+use syncer_client::session::{self, Heartbeat, Job, KEEP_ALIVE_INTERVAL, Report};
 use syncer_client::transfer::{BackupStore, DataSource};
 use tauri::{AppHandle, Emitter};
 
 const PORT: u16 = 7878;
-const IO_TIMEOUT: Duration = Duration::from_secs(15);
+pub const IO_TIMEOUT: Duration = Duration::from_secs(15);
 const STATUS_INTERVAL: Duration = Duration::from_secs(3);
+const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
+/// Failed checks in a row before Tailscale is treated as disconnected.
+const MAX_STATUS_FAILURES: u32 = 5;
 const TAILSCALE_START_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -34,6 +38,7 @@ struct Inner {
     waiting: Option<TcpStream>,
     active: Option<TcpStream>,
     syncing: bool,
+    cancelled: bool,
 }
 
 #[derive(Clone, Default)]
@@ -63,21 +68,12 @@ fn tailscale_executable() -> String {
     std::env::var("TAILSCALE").unwrap_or_else(|_| "tailscale".into())
 }
 
-fn command_error(output: &std::process::Output) -> String {
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    match (stderr.trim(), stdout.trim()) {
-        ("", "") => format!("command exited with {}", output.status),
-        ("", stdout) => stdout.to_string(),
-        (stderr, "") => stderr.to_string(),
-        (stderr, stdout) => format!("{stderr}\n{stdout}"),
-    }
-}
-
-fn status_output() -> io::Result<std::process::Output> {
-    Command::new(tailscale_executable())
-        .args(["status", "--json"])
-        .output()
+fn status_output() -> Result<Output, String> {
+    command::run(
+        &tailscale_executable(),
+        &["status", "--json"],
+        STATUS_TIMEOUT,
+    )
 }
 
 fn parse_status(data: &[u8]) -> Result<TailscaleStatus, String> {
@@ -118,7 +114,7 @@ fn query_tailscale() -> TailscaleStatus {
                 parse_status(&output.stdout)
             } else {
                 // Tailscale may still provide structured status while stopped.
-                parse_status(&output.stdout).or_else(|_| Err(command_error(&output)))
+                parse_status(&output.stdout).or_else(|_| Err(command::output_text(&output)))
             }
         });
     result.unwrap_or_else(|error| TailscaleStatus {
@@ -157,31 +153,47 @@ fn disconnect(app: &AppHandle, state: &ServerState) -> Result<(), String> {
     }
     drop(inner);
     for stream in waiting.into_iter().chain(active) {
-        if let Err(error) = stream.shutdown(Shutdown::Both) {
+        if let Err(error) = session::close(&stream) {
             eprintln!("Failed to close client connection: {error}");
         }
     }
     Ok(())
 }
 
-fn check_waiting_client(state: &ServerState, notify: impl FnOnce()) -> Result<(), String> {
+/// Check the waiting client. `ping` also tells it that the laptop is still there, which
+/// makes the system notice a device that has lost its network.
+fn check_waiting_client(
+    state: &ServerState,
+    ping: bool,
+    notify: impl FnOnce(),
+) -> Result<(), String> {
     let mut inner = state.inner.lock().map_err(|e| e.to_string())?;
-    let disconnected = match inner.waiting.as_ref() {
-        Some(stream) => match stream.peek(&mut [0]) {
-            Ok(0) => true,
-            Ok(_) => {
-                eprintln!("Client sent data before receiving a game plan");
-                true
-            }
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => false,
-            Err(error) => {
-                eprintln!("Client connection failed: {error}");
-                true
-            }
-        },
-        None => false,
+    let Some(stream) = inner.waiting.as_mut() else {
+        return Ok(());
     };
-    if disconnected {
+    let connected = match stream.peek(&mut [0]) {
+        Ok(0) => false,
+        Ok(_) => {
+            eprintln!("Client sent data before receiving a game plan");
+            false
+        }
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            let result = if ping {
+                protocol::write_message(stream, &Message::KeepAlive)
+            } else {
+                Ok(())
+            };
+            if let Err(error) = &result {
+                eprintln!("Client stopped responding: {error}");
+            }
+            result.is_ok()
+        }
+        Err(error) => {
+            eprintln!("Client connection failed: {error}");
+            false
+        }
+    };
+    if !connected {
         inner.waiting.take();
         notify();
     }
@@ -194,11 +206,17 @@ fn accept_client(
     notify: impl FnOnce(),
 ) -> Result<(), String> {
     match listener.accept() {
-        Ok((stream, _)) => {
+        Ok((stream, address)) => {
             stream.set_nonblocking(true).map_err(|e| e.to_string())?;
             let mut inner = state.inner.lock().map_err(|e| e.to_string())?;
-            if inner.waiting.is_some() || inner.syncing {
-                if let Err(error) = stream.shutdown(Shutdown::Both) {
+            // The same device connecting again means that it lost its old connection.
+            let taken = inner.waiting.as_ref().is_some_and(|waiting| {
+                waiting
+                    .peer_addr()
+                    .is_ok_and(|waiting| waiting.ip() != address.ip())
+            });
+            if taken || inner.syncing {
+                if let Err(error) = session::close(&stream) {
                     eprintln!("Failed to close additional client connection: {error}");
                 }
                 return Ok(());
@@ -207,8 +225,36 @@ fn accept_client(
             notify();
             Ok(())
         }
-        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock
+                    | io::ErrorKind::Interrupted
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::ConnectionReset
+            ) =>
+        {
+            Ok(())
+        }
         Err(error) => Err(format!("Accept failed: {error}")),
+    }
+}
+
+/// Ignore a few failed checks in a row, so that one of them does not stop a sync.
+fn settle_status(
+    current: &TailscaleStatus,
+    new: TailscaleStatus,
+    failures: &mut u32,
+) -> TailscaleStatus {
+    if new.error.is_none() {
+        *failures = 0;
+        return new;
+    }
+    *failures += 1;
+    if current.running && *failures < MAX_STATUS_FAILURES {
+        current.clone()
+    } else {
+        new
     }
 }
 
@@ -225,33 +271,36 @@ pub fn start_monitor(app: AppHandle, state: ServerState) {
 }
 
 fn monitor(app: &AppHandle, state: &ServerState) -> Result<(), String> {
+    // Checked on another thread, so that a slow check does not hold up the client.
+    let (sender, statuses) = mpsc::channel();
+    thread::spawn(move || {
+        while sender.send(query_tailscale()).is_ok() {
+            thread::sleep(STATUS_INTERVAL);
+        }
+    });
     let mut listener: Option<TcpListener> = None;
-    let mut bound_address: Option<String> = None;
-    let mut next_status = Instant::now();
+    let mut status = TailscaleStatus::default();
+    let mut failures = 0;
+    let mut next_ping = Instant::now();
     loop {
-        if Instant::now() >= next_status {
-            let status = query_tailscale();
-            next_status = Instant::now() + STATUS_INTERVAL;
-            {
-                let mut inner = state.inner.lock().map_err(|e| e.to_string())?;
-                if inner.tailscale != status {
-                    inner.tailscale = status.clone();
-                    drop(inner);
-                    emit(app, "syncer://tailscale-status", status.clone());
+        if let Ok(new) = statuses.try_recv() {
+            let new = settle_status(&status, new, &mut failures);
+            if new != status {
+                if new.address != status.address {
+                    disconnect(app, state)?;
+                    listener = None;
                 }
+                status = new;
+                state.inner.lock().map_err(|e| e.to_string())?.tailscale = status.clone();
+                emit(app, "syncer://tailscale-status", status.clone());
             }
-            if status.address != bound_address {
-                disconnect(app, state)?;
-                listener = None;
-                bound_address = None;
-            }
-            if let Some(address) = status.address.as_ref() {
-                if listener.is_none() {
-                    match TcpListener::bind((address.as_str(), PORT)) {
+            match status.address.as_ref() {
+                Some(address) if listener.is_none() => {
+                    let bound = TcpListener::bind((address.as_str(), PORT))
+                        .and_then(|socket| socket.set_nonblocking(true).map(|()| socket));
+                    match bound {
                         Ok(socket) => {
-                            socket.set_nonblocking(true).map_err(|e| e.to_string())?;
                             listener = Some(socket);
-                            bound_address = Some(address.clone());
                             set_listener_error(app, state, None)?;
                         }
                         Err(error) => set_listener_error(
@@ -261,21 +310,25 @@ fn monitor(app: &AppHandle, state: &ServerState) -> Result<(), String> {
                         )?,
                     }
                 }
-            } else {
-                set_listener_error(app, state, None)?;
+                Some(_) => {}
+                None => set_listener_error(app, state, None)?,
             }
         }
+        let ping = Instant::now() >= next_ping;
+        if ping {
+            next_ping = Instant::now() + KEEP_ALIVE_INTERVAL;
+        }
+        check_waiting_client(state, ping, || {
+            emit(app, "syncer://connection-status", false);
+        })?;
         if let Some(socket) = listener.as_ref() {
-            check_waiting_client(state, || {
-                emit(app, "syncer://connection-status", false);
-            })?;
-            if let Err(error) = accept_client(state, socket, || {
+            let accepted = accept_client(state, socket, || {
                 emit(app, "syncer://connection-status", true);
-            }) {
+            });
+            if let Err(error) = accepted {
+                // Listen again after the next status check, leaving any sync running.
                 set_listener_error(app, state, Some(error))?;
-                disconnect(app, state)?;
                 listener = None;
-                bound_address = None;
             }
         }
         thread::sleep(Duration::from_millis(100));
@@ -300,66 +353,8 @@ pub fn connected(state: &ServerState) -> Result<bool, String> {
 }
 
 fn run_tailscale_up(executable: &str, timeout: Duration) -> Result<Output, String> {
-    fn read_output(
-        mut pipe: impl Read + Send + 'static,
-    ) -> thread::JoinHandle<io::Result<Vec<u8>>> {
-        thread::spawn(move || {
-            let mut output = Vec::new();
-            pipe.read_to_end(&mut output).map(|_| output)
-        })
-    }
-
-    let mut child = Command::new(executable)
-        .arg("up")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("Could not start Tailscale: {e}"))?;
-    let stdout = child.stdout.take().expect("piped stdout");
-    let stderr = child.stderr.take().expect("piped stderr");
-    let stdout = read_output(stdout);
-    let stderr = read_output(stderr);
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
-            Ok(None) => {
-                if let Err(error) = child.kill() {
-                    if child.try_wait().map_err(|e| e.to_string())?.is_none() {
-                        return Err(format!(
-                            "Could not stop timed-out Tailscale command: {error}"
-                        ));
-                    }
-                }
-                child.wait().map_err(|e| e.to_string())?;
-                return Err(format!(
-                    "Could not start Tailscale: command timed out after {timeout:?}"
-                ));
-            }
-            Err(error) => {
-                let cleanup = child.kill().and_then(|_| child.wait().map(|_| ()));
-                return Err(match cleanup {
-                    Ok(()) => format!("Could not wait for Tailscale: {error}"),
-                    Err(cleanup) => format!(
-                        "Could not wait for Tailscale: {error}; could not stop command: {cleanup}"
-                    ),
-                });
-            }
-        }
-    };
-    let read = |handle: thread::JoinHandle<io::Result<Vec<u8>>>| {
-        handle
-            .join()
-            .map_err(|_| "Failed to read Tailscale output".to_string())?
-            .map_err(|e| format!("Failed to read Tailscale output: {e}"))
-    };
-    Ok(Output {
-        status,
-        stdout: read(stdout)?,
-        stderr: read(stderr)?,
-    })
+    command::run(executable, &["up"], timeout)
+        .map_err(|e| format!("Could not start Tailscale: {e}"))
 }
 
 pub fn start_tailscale(state: &ServerState) -> Result<(), String> {
@@ -368,14 +363,12 @@ pub fn start_tailscale(state: &ServerState) -> Result<(), String> {
     {
         let output = status_output().map_err(|e| format!("Could not check Tailscale: {e}"))?;
         if !output.status.success() && parse_status(&output.stdout).is_err() {
-            let launch = Command::new("/usr/bin/open")
-                .args(["-a", "Tailscale"])
-                .output()
+            let launch = command::run("/usr/bin/open", &["-a", "Tailscale"], STATUS_TIMEOUT)
                 .map_err(|e| format!("Could not open Tailscale: {e}"))?;
             if !launch.status.success() {
                 return Err(format!(
                     "Could not open Tailscale: {}",
-                    command_error(&launch)
+                    command::output_text(&launch)
                 ));
             }
             let deadline = Instant::now() + Duration::from_secs(10);
@@ -388,7 +381,7 @@ pub fn start_tailscale(state: &ServerState) -> Result<(), String> {
                 if Instant::now() >= deadline {
                     return Err(format!(
                         "Tailscale service did not start: {}",
-                        command_error(&output)
+                        command::output_text(&output)
                     ));
                 }
                 thread::sleep(Duration::from_millis(250));
@@ -401,7 +394,7 @@ pub fn start_tailscale(state: &ServerState) -> Result<(), String> {
     } else {
         Err(format!(
             "Could not start Tailscale: {}",
-            command_error(&output)
+            command::output_text(&output)
         ))
     }
 }
@@ -416,6 +409,7 @@ pub fn take_connection(state: &ServerState) -> Result<TcpStream, String> {
         Ok(clone) => {
             inner.active = Some(clone);
             inner.syncing = true;
+            inner.cancelled = false;
         }
         Err(error) => {
             inner.waiting = Some(stream);
@@ -438,6 +432,29 @@ pub fn finish_connection(app: &AppHandle, state: &ServerState) {
     }
 }
 
+/// Stop the running sync by closing its connection. Files that were not fully received
+/// are discarded.
+pub fn cancel(state: &ServerState) -> Result<(), String> {
+    let mut inner = state.inner.lock().map_err(|e| e.to_string())?;
+    if !inner.syncing {
+        return Err("No sync is running".into());
+    }
+    inner.cancelled = true;
+    if let Some(stream) = &inner.active {
+        if let Err(error) = session::close(stream) {
+            eprintln!("Failed to close client connection: {error}");
+        }
+    }
+    drop(inner);
+    // Dropping the sender ends any wait for the user's answer.
+    state.approval.lock().map_err(|e| e.to_string())?.take();
+    Ok(())
+}
+
+pub fn was_cancelled(state: &ServerState) -> bool {
+    state.inner.lock().is_ok_and(|inner| inner.cancelled)
+}
+
 /// Show the conflicts to the user and wait for the games they choose to replace.
 pub fn ask_approval(
     app: &AppHandle,
@@ -446,9 +463,12 @@ pub fn ask_approval(
 ) -> Result<Vec<String>, String> {
     let (sender, receiver) = mpsc::channel();
     *state.approval.lock().map_err(|e| e.to_string())? = Some(sender);
+    if was_cancelled(state) {
+        return Err("Sync cancelled".into());
+    }
     app.emit("syncer://conflicts", conflicts)
         .map_err(|e| format!("Could not show conflicts: {e}"))?;
-    receiver.recv().map_err(|e| e.to_string())
+    receiver.recv().map_err(|_| "Sync cancelled".into())
 }
 
 pub fn answer_approval(state: &ServerState, approved: Vec<String>) -> Result<(), String> {
@@ -537,6 +557,8 @@ pub struct Storage {
     pub temp: PathBuf,
     pub backups: BackupStore,
     pub history: PathBuf,
+    /// How long the client may be silent before the sync fails.
+    pub timeout: Duration,
 }
 
 /// Send the plan, let `approve` choose which conflicting games to replace, then transfer.
@@ -549,19 +571,14 @@ pub fn transfer(
 ) -> Result<Report, String> {
     stream.set_nonblocking(false).map_err(|e| e.to_string())?;
     stream
-        .set_read_timeout(Some(IO_TIMEOUT))
+        .set_read_timeout(Some(storage.timeout))
         .map_err(|e| e.to_string())?;
     stream
-        .set_write_timeout(Some(IO_TIMEOUT))
+        .set_write_timeout(Some(storage.timeout))
         .map_err(|e| e.to_string())?;
     let ids: Vec<String> = plan.items.iter().map(|i| i.file_id.clone()).collect();
     protocol::write_message(stream, &Message::Plan(plan)).map_err(|e| e.to_string())?;
-    stream.set_read_timeout(None).map_err(|e| e.to_string())?;
-    let response = protocol::read_message(stream);
-    stream
-        .set_read_timeout(Some(IO_TIMEOUT))
-        .map_err(|e| e.to_string())?;
-    let replies = match response {
+    let replies = match protocol::read_message(stream) {
         Ok(Message::Response(response))
             if response.version == protocol::VERSION && response.items.len() == paths.len() =>
         {
@@ -571,6 +588,8 @@ pub fn transfer(
         Err(e) => return Err(format!("Could not receive plan response: {e}")),
     };
 
+    // The user may take a while to answer, and large folders take time to read.
+    let heartbeat = Heartbeat::start(stream).map_err(|e| e.to_string())?;
     let mut history = History::load(storage.history.clone());
     let mut report = Report::default();
     let mut conflicts = Vec::new();
@@ -605,6 +624,7 @@ pub fn transfer(
             *local = None;
         }
     }
+    drop(heartbeat);
     let decision = local.iter().map(Option::is_some).collect();
     protocol::write_message(stream, &Message::Decision(decision)).map_err(|e| e.to_string())?;
 
@@ -654,6 +674,7 @@ pub fn transfer(
 mod tests {
     use super::*;
     use std::fs;
+    use std::io::Read;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
@@ -725,7 +746,7 @@ exit 1
         )
         .unwrap();
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
-        let output = Command::new(std::env::current_exe().unwrap())
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "network::tests::starts_tailscale_only_when_requested",
@@ -762,7 +783,7 @@ exit 1
         let executable = executable.to_str().unwrap();
         let output = run_tailscale_up(executable, Duration::from_secs(2)).unwrap();
         assert!(!output.status.success());
-        assert_eq!(command_error(&output), "permission denied");
+        assert_eq!(command::output_text(&output), "permission denied");
 
         fs::write(executable, "#!/bin/sh\nexec sleep 30\n").unwrap();
         let started = Instant::now();
@@ -776,6 +797,7 @@ exit 1
             temp: dir.join("server-temp"),
             backups: BackupStore::new(dir.join("server-backups")),
             history: history::history_file(dir),
+            timeout: IO_TIMEOUT,
         }
     }
 
@@ -894,10 +916,12 @@ exit 1
         };
         let unexpected = |_: Vec<Conflict>| panic!("unexpected conflict");
 
-        assert_eq!(sync(unexpected).synced, 1);
+        let report = sync(unexpected);
+        assert_eq!(report.synced, 1, "{report}");
         // Normal use: only the sender changed.
         fs::write(&laptop, b"second").unwrap();
-        assert_eq!(sync(unexpected).synced, 1);
+        let report = sync(unexpected);
+        assert_eq!(report.synced, 1, "{report}");
         assert_eq!(fs::read(&miyoo).unwrap(), b"second");
 
         fs::write(&miyoo, b"played on miyoo").unwrap();
@@ -908,7 +932,8 @@ exit 1
         assert_eq!((report.synced, report.skipped), (0, 1));
         assert_eq!(fs::read(&miyoo).unwrap(), b"played on miyoo");
 
-        assert_eq!(sync(|_| Ok(vec!["game".into()])).synced, 1);
+        let report = sync(|_| Ok(vec!["game".into()]));
+        assert_eq!(report.synced, 1, "{report}");
         assert_eq!(fs::read(&miyoo).unwrap(), b"second");
         let backups = BackupStore::new(dir.0.join("client/backups")).game_dir("game");
         let saved = fs::read_dir(backups)
@@ -918,33 +943,96 @@ exit 1
     }
 
     #[test]
-    fn waits_for_client_approval_beyond_transfer_timeout() {
+    fn waits_for_client_choices_only_while_it_is_responding() {
         use syncer_client::protocol::{ItemReply, PlanResponse};
 
+        for responding in [true, false] {
+            let dir = TestDir::new();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let mut storage = storage(&dir.0);
+            storage.timeout = Duration::from_millis(600);
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let plan = vec![("skipped".into(), true)];
+                let paths = vec![(true, DataSource::Path(PathBuf::from("unused")))];
+                let plan = encode_plan(&plan, &paths).unwrap();
+                transfer(&mut stream, plan, &paths, &storage, |_| panic!("no conflict"))
+            });
+            let mut client = TcpStream::connect(address).unwrap();
+            protocol::read_message(&mut client).unwrap();
+            if responding {
+                for _ in 0..15 {
+                    thread::sleep(Duration::from_millis(100));
+                    protocol::write_message(&mut client, &Message::KeepAlive).unwrap();
+                }
+                protocol::write_message(
+                    &mut client,
+                    &Message::Response(PlanResponse {
+                        version: protocol::VERSION,
+                        items: vec![ItemReply::default()],
+                    }),
+                )
+                .unwrap();
+                let report = server.join().unwrap().unwrap();
+                assert_eq!((report.synced, report.skipped), (0, 1));
+            } else {
+                let error = server.join().unwrap().unwrap_err();
+                assert!(error.contains("stopped responding"), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn cancelling_ends_a_wait_for_the_client() {
         let dir = TestDir::new();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let storage = storage(&dir.0);
-        let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let plan = vec![("skipped".into(), true)];
-            let paths = vec![(true, DataSource::Path(PathBuf::from("unused")))];
-            let plan = encode_plan(&plan, &paths).unwrap();
-            transfer(&mut stream, plan, &paths, &storage, |_| panic!("no conflict"))
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        let state = ServerState::default();
+        assert!(cancel(&state).is_err());
+        state.inner.lock().unwrap().waiting = Some(stream);
+        let mut stream = take_connection(&state).unwrap();
+        let mut storage = storage(&dir.0);
+        storage.timeout = Duration::from_secs(60);
+        let sync = thread::spawn(move || {
+            let plan = encode_plan(&[], &[]).unwrap();
+            transfer(&mut stream, plan, &[], &storage, |_| Ok(vec![]))
         });
-        let mut client = TcpStream::connect(address).unwrap();
-        protocol::read_message(&mut client).unwrap();
-        thread::sleep(IO_TIMEOUT + Duration::from_millis(250));
-        protocol::write_message(
-            &mut client,
-            &Message::Response(PlanResponse {
-                version: protocol::VERSION,
-                items: vec![ItemReply::default()],
-            }),
-        )
-        .unwrap();
-        let report = server.join().unwrap().unwrap();
-        assert_eq!((report.synced, report.skipped), (0, 1));
+        thread::sleep(Duration::from_millis(100));
+        let started = Instant::now();
+        cancel(&state).unwrap();
+        assert!(sync.join().unwrap().is_err());
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(was_cancelled(&state));
+    }
+
+    #[test]
+    fn a_failed_status_check_does_not_disconnect() {
+        let running = TailscaleStatus {
+            checked: true,
+            running: true,
+            address: Some("100.1.2.3".into()),
+            error: None,
+        };
+        let failed = TailscaleStatus {
+            checked: true,
+            error: Some("timed out".into()),
+            ..Default::default()
+        };
+        let stopped = TailscaleStatus {
+            checked: true,
+            ..Default::default()
+        };
+        let mut failures = 0;
+        for _ in 1..MAX_STATUS_FAILURES {
+            assert_eq!(settle_status(&running, failed.clone(), &mut failures), running);
+        }
+        assert_eq!(settle_status(&running, failed.clone(), &mut failures), failed);
+        assert_eq!(settle_status(&failed, running.clone(), &mut failures), running);
+        assert_eq!(failures, 0);
+        // An actual disconnection is reported immediately.
+        assert_eq!(settle_status(&running, stopped.clone(), &mut failures), stopped);
     }
 
     #[test]
@@ -1010,7 +1098,7 @@ exit 1
     }
 
     #[test]
-    fn tracks_client_arrival_disconnect_and_rejects_an_extra_client() {
+    fn tracks_client_arrival_and_disconnect_and_accepts_a_reconnection() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let state = ServerState::default();
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -1018,16 +1106,25 @@ exit 1
         accept_client(&state, &listener, || accepted = true).unwrap();
         assert!(accepted);
         assert!(connected(&state).unwrap());
-        let _extra = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        check_waiting_client(&state, true, || panic!("client is connected")).unwrap();
+        let mut stale = client;
+        assert!(matches!(
+            protocol::read_frame(&mut stale),
+            Ok(Message::KeepAlive)
+        ));
+
+        // The same device replaces its old connection.
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         accepted = false;
         accept_client(&state, &listener, || accepted = true).unwrap();
-        assert!(!accepted);
+        assert!(accepted);
         assert!(connected(&state).unwrap());
+        assert_eq!(stale.read(&mut [0]).unwrap(), 0);
         drop(client);
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut disconnected = false;
         while !disconnected {
-            check_waiting_client(&state, || disconnected = true).unwrap();
+            check_waiting_client(&state, false, || disconnected = true).unwrap();
             if disconnected {
                 break;
             }

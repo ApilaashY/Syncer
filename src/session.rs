@@ -3,14 +3,15 @@
 use crate::protocol::{self, ItemResult, Message};
 use crate::transfer::{BackupStore, DataSource, TransferError};
 use std::fmt;
-use std::io::{self, Read, Write};
+use std::io;
+use std::net::{Shutdown, TcpStream};
 use std::path::Path;
-use std::sync::mpsc::{self, RecvTimeoutError};
-use std::thread;
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 /// Must be well below the read timeout of the waiting device.
-const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(4);
+pub const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(4);
 
 pub struct Job<'a> {
     pub id: &'a str,
@@ -72,35 +73,67 @@ impl fmt::Display for Report {
     }
 }
 
-/// Do slow work while telling the peer that this device is still busy.
-fn with_keep_alive<T: Send>(
-    writer: &mut impl Write,
-    interval: Duration,
-    work: impl FnOnce() -> T + Send,
-) -> io::Result<T> {
-    thread::scope(|scope| {
-        let (sender, receiver) = mpsc::channel();
-        scope.spawn(move || {
-            // The receiver is gone only if the connection already failed.
-            let _ = sender.send(work());
-        });
-        loop {
-            match receiver.recv_timeout(interval) {
-                Ok(value) => return Ok(value),
-                Err(RecvTimeoutError::Timeout) => {
-                    protocol::write_message(writer, &Message::KeepAlive)?
-                }
-                Err(RecvTimeoutError::Disconnected) => {
-                    return Err(io::Error::other("Could not finish installing files"));
+/// Close a connection and end any read or write in progress on another thread.
+pub fn close(stream: &TcpStream) -> io::Result<()> {
+    let result = stream.shutdown(Shutdown::Both);
+    // Unlike other systems, Windows leaves a blocked read waiting after a shutdown.
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use std::os::windows::io::AsRawSocket;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CancelIoEx(handle: *mut c_void, overlapped: *mut c_void) -> i32;
+        }
+        // SAFETY: the socket stays open while `stream` is borrowed, and a null second
+        // argument means every operation on it. It only fails if there is none to cancel.
+        unsafe { CancelIoEx(stream.as_raw_socket() as *mut c_void, std::ptr::null_mut()) };
+    }
+    result
+}
+
+/// Tells the other device that this one is still there, until dropped. Use it whenever the
+/// other side is waiting, and do not write to the stream meanwhile.
+pub struct Heartbeat {
+    stop: Option<Sender<()>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Heartbeat {
+    pub fn start(stream: &TcpStream) -> io::Result<Self> {
+        Self::with_interval(stream, KEEP_ALIVE_INTERVAL)
+    }
+
+    fn with_interval(stream: &TcpStream, interval: Duration) -> io::Result<Self> {
+        let mut stream = stream.try_clone()?;
+        let (stop, stopped) = mpsc::channel();
+        let thread = thread::spawn(move || {
+            while let Err(RecvTimeoutError::Timeout) = stopped.recv_timeout(interval) {
+                // If the connection is lost, the next read or write reports it.
+                if protocol::write_message(&mut stream, &Message::KeepAlive).is_err() {
+                    break;
                 }
             }
+        });
+        Ok(Self {
+            stop: Some(stop),
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for Heartbeat {
+    fn drop(&mut self) {
+        self.stop.take();
+        if self.thread.take().is_some_and(|t| t.join().is_err()) {
+            eprintln!("Keep-alive thread failed");
         }
-    })
+    }
 }
 
 /// Transfer one item and return the receiver's confirmation.
 fn run_job(
-    stream: &mut (impl Read + Write),
+    stream: &mut TcpStream,
     job: &Job,
     temp_store: &Path,
     backups: &BackupStore,
@@ -116,10 +149,11 @@ fn run_job(
     }
     let staged = job.source.receive(stream, temp_store)?;
     report.missing += staged.missing();
-    let installed = with_keep_alive(stream, KEEP_ALIVE_INTERVAL, || {
-        let moved = staged.install(backups, job.id)?;
-        Ok::<_, io::Error>((moved, job.source.digest()?))
-    })?;
+    let heartbeat = Heartbeat::start(stream)?;
+    let installed = staged
+        .install(backups, job.id)
+        .and_then(|moved| Ok((moved, job.source.digest()?)));
+    drop(heartbeat);
     let result = match installed {
         Ok((moved, digest)) => ItemResult {
             error: None,
@@ -139,7 +173,7 @@ fn run_job(
 /// Transfer each item in order. `synced` is called with the receiver's fingerprint after
 /// each confirmed item. Returns whether the connection is still usable.
 pub fn run_jobs(
-    stream: &mut (impl Read + Write),
+    stream: &mut TcpStream,
     jobs: &[Job],
     temp_store: &Path,
     backups: &BackupStore,
@@ -162,7 +196,8 @@ pub fn run_jobs(
             }) => report.fail(job.id, &error),
             Err(TransferError::Item(reason)) => report.fail(job.id, &reason),
             Err(TransferError::Connection(e)) => {
-                report.fail(job.id, &format!("not confirmed, connection lost ({e})"));
+                let e = protocol::explain_connection_error(e);
+                report.fail(job.id, &format!("not confirmed ({e})"));
                 for job in &jobs[index + 1..] {
                     report.fail(job.id, "not started, connection lost");
                 }
@@ -176,21 +211,29 @@ pub fn run_jobs(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpListener;
 
     #[test]
-    fn slow_work_sends_keep_alives_that_readers_ignore() {
-        let mut wire = Vec::new();
-        let value = with_keep_alive(&mut wire, Duration::from_millis(10), || {
-            thread::sleep(Duration::from_millis(100));
-            7
-        })
-        .unwrap();
-        assert_eq!(value, 7);
-        assert!(!wire.is_empty());
-        protocol::write_message(&mut wire, &Message::Done).unwrap();
+    fn heartbeat_keeps_a_waiting_reader_alive_until_dropped() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut reader = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut busy, _) = listener.accept().unwrap();
+        reader
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let worker = thread::spawn(move || {
+            let heartbeat = Heartbeat::with_interval(&busy, Duration::from_millis(50)).unwrap();
+            thread::sleep(Duration::from_millis(1500));
+            drop(heartbeat);
+            protocol::write_message(&mut busy, &Message::Done).unwrap();
+            busy
+        });
         assert!(matches!(
-            protocol::read_message(&mut wire.as_slice()),
+            protocol::read_message(&mut reader),
             Ok(Message::Done)
         ));
+        let _busy = worker.join().unwrap();
+        let error = protocol::read_message(&mut reader).unwrap_err();
+        assert!(error.to_string().contains("stopped responding"), "{error}");
     }
 }

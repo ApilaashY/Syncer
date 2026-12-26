@@ -431,7 +431,7 @@ fn prompts_for_unknown_ids_and_persists_accepted_mapping() {
 }
 
 #[test]
-fn waits_for_game_plan_beyond_read_timeout() {
+fn waits_for_a_plan_only_while_the_laptop_is_responding() {
     let dir = TestDir::new();
     let path = dir.0.join("config.json");
     fs::write(
@@ -439,31 +439,50 @@ fn waits_for_game_plan_beyond_read_timeout() {
         serde_json::json!({"tmp-store": dir.0, "saves": []}).to_string(),
     )
     .unwrap();
-    let mut config = ClientConfig::load(&path).unwrap();
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
+    for responding in [true, false] {
+        let mut config = ClientConfig::load(&path).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            if responding {
+                for _ in 0..15 {
+                    thread::sleep(Duration::from_millis(100));
+                    protocol::write_message(&mut stream, &Message::KeepAlive).unwrap();
+                }
+                assert!(negotiate(&mut stream, vec![]).is_empty());
+                protocol::write_message(&mut stream, &Message::Done).unwrap();
+            }
+            stream
+        });
+        let mut stream = TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_millis(600)))
+            .unwrap();
+        let result = connection::sync(&mut stream, &path, &mut config, |_| {
+            panic!("unexpected prompt")
+        });
+        if responding {
+            assert_eq!(result.unwrap().to_string(), "Synced 0 item(s); skipped 0");
+        } else {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("stopped responding"), "{error}");
+        }
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn retries_until_the_laptop_is_listening() {
+    let reserved = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = reserved.local_addr().unwrap();
+    drop(reserved);
+    assert!(connection::connect_with_retry(&address.to_string(), Duration::ZERO).is_err());
     let server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        thread::sleep(Duration::from_millis(150));
-        assert!(negotiate(&mut stream, vec![]).is_empty());
-        protocol::write_message(&mut stream, &Message::Done).unwrap();
+        thread::sleep(Duration::from_millis(500));
+        TcpListener::bind(address).unwrap().accept().unwrap();
     });
-    let mut stream = std::net::TcpStream::connect(address).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_millis(25)))
-        .unwrap();
-    assert_eq!(
-        connection::sync(&mut stream, &path, &mut config, |_| panic!(
-            "unexpected prompt"
-        ))
-        .unwrap()
-        .to_string(),
-        "Synced 0 item(s); skipped 0"
-    );
-    assert_eq!(
-        stream.read_timeout().unwrap(),
-        Some(Duration::from_millis(25))
-    );
+    connection::connect_with_retry(&address.to_string(), Duration::from_secs(20)).unwrap();
     server.join().unwrap();
 }
 

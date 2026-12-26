@@ -493,6 +493,15 @@ function App() {
     };
   }, []);
 
+  async function cancelSync() {
+    setStatus("Cancelling...");
+    try {
+      await invoke("cancel_sync");
+    } catch (e) {
+      setStatus(`Could not cancel the sync: ${e}`);
+    }
+  }
+
   async function answerConflicts(approved: string[]) {
     setConflicts([]);
     try {
@@ -712,9 +721,12 @@ function App() {
           {connectionError && <p className="error">{connectionError}</p>}
           {status && <p className="status">{status}</p>}
         </div>
-        <button type="button" className="primary sync-button" onClick={sync} disabled={!connected || !tailscale.running || busy || loadingGames || savingId !== null || games.every((game) => game.direction === "none")}>
-          {busy ? "Syncing..." : "Sync"}
-        </button>
+        <div className="sync-actions">
+          {busy && <button type="button" onClick={cancelSync}>Cancel</button>}
+          <button type="button" className="primary sync-button" onClick={sync} disabled={!connected || !tailscale.running || busy || loadingGames || savingId !== null || games.every((game) => game.direction === "none")}>
+            {busy ? "Syncing..." : "Sync"}
+          </button>
+        </div>
       </footer>
 
       {showAddGame && (

@@ -1,9 +1,14 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
+use std::net::TcpStream;
+use std::path::Path;
 use std::time::Duration;
 
-use syncer_client::connection;
+use cancel::CancelButton;
+use syncer_client::connection::{self, ClientConfig};
+use syncer_client::session::Report;
 
+mod cancel;
 mod onion_picker;
 
 const CONFIG_PATHS: [&str; 2] = ["/mnt/SDCARD/App/Syncer/syncer.conf", "./syncer.conf"];
@@ -158,6 +163,33 @@ mod tests {
     }
 }
 
+fn sync(
+    ui: &mut Ui,
+    stream: &mut TcpStream,
+    config_path: &Path,
+    config: &mut ClientConfig,
+) -> Result<Report, String> {
+    ui.log("Connected. Start the sync on the laptop.");
+    let button = match CancelButton::watch(stream) {
+        Ok(button) => {
+            ui.log("Press B to cancel.");
+            Some(button)
+        }
+        Err(e) => {
+            eprintln!("Cancel button unavailable: {e}");
+            None
+        }
+    };
+    let plan = connection::wait_for_plan(stream);
+    if button.is_some_and(CancelButton::finish) {
+        return Err("Cancelled".into());
+    }
+    let plan = plan.map_err(|e| format!("Sync failed: {e}"))?;
+    ui.log("Syncing...");
+    connection::run_plan(stream, &plan, config_path, config, onion_picker::choose)
+        .map_err(|e| format!("Sync failed: {e}"))
+}
+
 fn main() {
     let mut ui = Ui::new();
     ui.log("Loading config...");
@@ -185,12 +217,10 @@ fn main() {
         Err(e) => Err(format!("Tailscale up failed: {e}")),
         Ok(()) => {
             ui.log("Connecting...");
-            connection::connect(&cfg.target)
+            connection::connect_with_retry(&cfg.target, connection::CONNECT_LIMIT)
                 .map_err(|e| format!("Connect failed: {e}"))
-                .and_then(|mut s| {
-                    ui.log("Syncing...");
-                    connection::sync(&mut s, config_path, &mut data_config, onion_picker::choose)
-                        .map_err(|e| format!("Transfer failed: {e}"))
+                .and_then(|mut stream| {
+                    sync(&mut ui, &mut stream, config_path, &mut data_config)
                 })
         }
     };
@@ -200,7 +230,11 @@ fn main() {
                 ui.log(line);
             }
         }
-        Err(e) => ui.log(&e),
+        Err(e) => {
+            for line in e.lines() {
+                ui.log(line);
+            }
+        }
     }
 
     ui.log("Stopping Tailscale...");

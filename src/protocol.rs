@@ -95,9 +95,25 @@ pub fn read_message(reader: &mut impl Read) -> io::Result<Message> {
                     format!("Unexpected message; update Syncer on both devices ({e})"),
                 ));
             }
+            Err(e) => return Err(explain_connection_error(e)),
             result => return result,
         }
     }
+}
+
+/// Replace unhelpful system messages for a lost connection, keeping the kind of error.
+pub fn explain_connection_error(error: io::Error) -> io::Error {
+    let message = match error.kind() {
+        io::ErrorKind::UnexpectedEof
+        | io::ErrorKind::ConnectionReset
+        | io::ErrorKind::ConnectionAborted
+        | io::ErrorKind::BrokenPipe => "The other device closed the connection",
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => {
+            "The other device stopped responding"
+        }
+        _ => return error,
+    };
+    io::Error::new(error.kind(), message)
 }
 
 pub fn unexpected_message() -> io::Error {

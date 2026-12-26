@@ -1,3 +1,5 @@
+#[path = "../../src/command.rs"]
+pub mod command;
 pub mod connection;
 #[path = "../../src/protocol.rs"]
 pub mod protocol;

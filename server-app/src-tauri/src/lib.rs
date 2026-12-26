@@ -314,17 +314,32 @@ async fn submit_game_plan(
             .join("transfers"),
         backups: BackupStore::new(data_dir.join("backups")),
         history: history::history_file(&data_dir),
+        timeout: network::IO_TIMEOUT,
     };
     let mut stream = network::take_connection(&state)?;
     tauri::async_runtime::spawn_blocking(move || {
         let active = ActiveTransfer { app, state };
-        network::transfer(&mut stream, encoded_plan, &paths, &storage, |conflicts| {
+        let result = network::transfer(&mut stream, encoded_plan, &paths, &storage, |conflicts| {
             network::ask_approval(&active.app, &active.state, conflicts)
-        })
-        .map(|report| report.to_string())
+        });
+        match result {
+            // Cancelling after the last game has no effect.
+            Ok(report) if report.failed == 0 => Ok(report.to_string()),
+            Ok(report) if network::was_cancelled(&active.state) => {
+                Ok(format!("Sync cancelled. {report}"))
+            }
+            Ok(report) => Ok(report.to_string()),
+            Err(_) if network::was_cancelled(&active.state) => Ok("Sync cancelled.".into()),
+            Err(error) => Err(error),
+        }
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn cancel_sync(state: State<'_, network::ServerState>) -> Result<(), String> {
+    network::cancel(&state)
 }
 
 /// Continue a sync that is waiting on conflicts, replacing only the approved games.
@@ -357,7 +372,8 @@ pub fn run() {
             start_tailscale,
             client_connection_status,
             submit_game_plan,
-            answer_conflicts
+            answer_conflicts,
+            cancel_sync
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
