@@ -217,12 +217,17 @@ server.
 
 ### Build for the handheld
 
-Run [`build-miyoo.sh`](build-miyoo.sh) on macOS or Linux, or in Git Bash on
-Windows. It needs only Rust installed with [rustup](https://rustup.rs), and adds
-the Rust target if it is missing:
+Run [`build-miyoo.sh`](build-miyoo.sh) on macOS or Linux, or
+[`build-miyoo.ps1`](build-miyoo.ps1) in PowerShell on Windows. Both need only Rust
+installed with [rustup](https://rustup.rs), and add the Rust target if it is
+missing:
 
 ```sh
 ./build-miyoo.sh
+```
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\build-miyoo.ps1
 ```
 
 The executable is written to
