@@ -194,6 +194,11 @@ fn sync(
 
 fn main() {
     let mut ui = Ui::new();
+    ui.log(&format!(
+        "Client version {}, protocol {}",
+        env!("CARGO_PKG_VERSION"),
+        syncer_client::protocol::VERSION
+    ));
     ui.log("Loading config...");
     let cfg = match load_config() {
         Ok(c) => c,
