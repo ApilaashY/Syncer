@@ -534,7 +534,8 @@ pub fn encode_plan(
             Err(error) => return Err(format!("Cannot access {}: {error}", path.display())),
         };
         let name = if *client_sends {
-            None
+            // Only used to suggest a match on the client.
+            file_name(path).ok()
         } else {
             Some(file_name(path)?)
         };

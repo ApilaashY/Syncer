@@ -684,7 +684,7 @@ fn converts_single_file_mapping_to_a_set_with_matching_names() {
         let mut stream = TcpStream::connect(address).unwrap();
         let mut names = Vec::new();
         let report = connection::sync(&mut stream, &path, &mut config, |request| {
-            assert_eq!(request.first, names.is_empty());
+            assert_eq!(request.position, (names.len() + 1, 2));
             let selected = request
                 .start
                 .as_ref()
@@ -708,7 +708,7 @@ fn games_cannot_share_a_location() {
     let request = PathRequest {
         file_id: "game".into(),
         label: Some("state".into()),
-        first: false,
+        position: (2, 2),
         client_sends: true,
         kind: None,
         name: None,

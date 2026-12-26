@@ -209,8 +209,8 @@ pub struct PathRequest {
     pub file_id: String,
     /// Label of the file when the item is a set of files.
     pub label: Option<String>,
-    /// False once the user has agreed to add this item.
-    pub first: bool,
+    /// Which file of the game this is, and how many there are to choose.
+    pub position: (usize, usize),
     pub client_sends: bool,
     pub kind: Option<DataKind>,
     /// Suggested file or folder name.
@@ -226,7 +226,7 @@ impl From<&PlanItem> for PathRequest {
         Self {
             file_id: item.file_id.clone(),
             label: None,
-            first: true,
+            position: (1, 1),
             client_sends: item.client_sends,
             kind: item.kind,
             name: item.name.clone(),
@@ -338,6 +338,7 @@ fn resolve_files(
         }
     }
     request.taken.extend(others);
+    request.position.1 = paths.iter().filter(|path| path.is_none()).count();
     let mut changed = false;
     for (file, slot) in item.files.iter().zip(&mut paths) {
         if slot.is_some() {
@@ -349,7 +350,7 @@ fn resolve_files(
             return Ok(None);
         };
         validate_mapping(&request, &path)?;
-        request.first = false;
+        request.position.0 += 1;
         request.taken.push(path.clone());
         request.start = path.parent().map(Path::to_path_buf);
         // Prefer the name the user just chose over older mappings.

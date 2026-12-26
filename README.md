@@ -16,7 +16,9 @@ end-to-end on a Miyoo Mini+.
     game-plan handling.
   - [`src/client_text.rs`](client-app/src/client_text.rs): command-line client for
     testing from a computer without a handheld.
-  - [`src/onion_picker.rs`](client-app/src/onion_picker.rs): OnionOS path picker.
+  - [`src/picker.rs`](client-app/src/picker.rs): file picker for new games.
+  - [`src/screen.rs`](client-app/src/screen.rs) and
+    [`src/input.rs`](client-app/src/input.rs): handheld screen and buttons.
 - [`src/transfer.rs`](src/transfer.rs): shared file and folder transfer protocol.
 - [`src/protocol.rs`](src/protocol.rs): messages used to agree on a sync and confirm it.
 - [`src/session.rs`](src/session.rs): transfer loop and keep-alive signals shared by
@@ -177,10 +179,26 @@ while it is waiting for the laptop. If either device stops responding for 15
 seconds, the other one gives up and reports it. The client keeps trying to
 connect for 45 seconds, and gives Tailscale 60 seconds to start.
 
-On OnionOS, the picker uses the system terminal and selection menu. Navigate
-with the D-pad and A; START cancels. Choose an existing file or folder, or
-for an incoming item choose the suggested name inside the current folder.
-Existing destination data may be overwritten or merged after confirmation.
+### Choose files on the handheld
+
+When the laptop syncs a game that the handheld does not know, the handheld asks
+where its data is. It searches `Saves/CurrentProfile` and lists files that look
+like the same game first, even if the name differs, so usually you only need to
+press A. For a game with several files, it then suggests the matching name and
+folder for each of the others.
+
+If the right file is not listed, choose **Browse the SD card**:
+
+| Button | Action |
+| --- | --- |
+| Up / Down | Move; hold to scroll |
+| A | Open a folder or choose a file |
+| B | Go back one folder |
+| Left / Right or L1 / R1 | Move a page |
+
+To store a file that does not exist yet, open a folder and choose **Save here
+as...**. Skipping a game asks again next time.
+
 The picker and handheld deployment have not yet been tested on a device.
 
 The handheld client runs `tailscale up` and `tailscale down`, which affects

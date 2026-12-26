@@ -1,15 +1,20 @@
-use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::fs;
+use std::io;
 use std::net::TcpStream;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 use std::time::Duration;
 
-use cancel::CancelButton;
+use input::{Button, Input};
+use screen::{Canvas, GLYPH, Screen, wrap};
 use syncer_client::connection::{self, ClientConfig};
-use syncer_client::session::Report;
+use syncer_client::protocol::GamePlan;
+use syncer_client::session::{self, Report};
 
-mod cancel;
-mod onion_picker;
+mod input;
+mod picker;
+mod screen;
 
 const CONFIG_PATHS: [&str; 2] = ["/mnt/SDCARD/App/Syncer/syncer.conf", "./syncer.conf"];
 
@@ -58,109 +63,108 @@ fn load_config() -> Result<Config, String> {
     })
 }
 
-// ---------- Minimal framebuffer UI ----------
+// ---------- Screen and buttons ----------
 
-/// Draws text lines to /dev/fb0 (Miyoo Mini+: 640x480, 32bpp). Falls back to stdout.
+/// Shows status messages and the file picker. Without a framebuffer, prints messages only.
 struct Ui {
-    fb: Option<File>,
-    w: usize,
-    h: usize,
-    bpp: usize,
+    screen: Screen,
+    input: Option<Input>,
     lines: Vec<String>,
 }
 
 impl Ui {
     fn new() -> Self {
-        let read = |p: &str| fs::read_to_string(p).ok();
-        let (w, h) = read("/sys/class/graphics/fb0/virtual_size")
-            .and_then(|s| {
-                let (a, b) = s.trim().split_once(',')?;
-                Some((a.parse().ok()?, b.parse().ok()?))
-            })
-            .unwrap_or((640, 480));
-        let bpp = read("/sys/class/graphics/fb0/bits_per_pixel")
-            .and_then(|s| s.trim().parse().ok())
-            .unwrap_or(32);
-        let fb = OpenOptions::new().write(true).open("/dev/fb0").ok();
+        let input = Input::open()
+            .inspect_err(|e| eprintln!("Buttons unavailable: {e}"))
+            .ok();
         Ui {
-            fb,
-            w,
-            h: h.min(480),
-            bpp,
+            screen: Screen::open(),
+            input,
             lines: Vec::new(),
         }
     }
 
-    fn log(&mut self, msg: &str) {
-        println!("{msg}");
-        self.lines.push(msg.to_string());
-        self.draw();
+    fn log(&mut self, message: &str) {
+        for line in message.lines() {
+            println!("{line}");
+            self.lines.push(line.to_string());
+        }
+        self.draw_log();
     }
 
-    fn draw(&mut self) {
-        let Some(fb) = self.fb.as_mut() else { return };
-        let buf = render(self.w, self.h, self.bpp / 8, &self.lines);
-        use std::io::Seek;
-        let _ = fb.seek(std::io::SeekFrom::Start(0));
-        let _ = fb.write_all(&buf);
+    fn draw_log(&mut self) {
+        let canvas = render_log(self.screen.width, self.screen.height, &self.lines);
+        self.screen.show(&canvas);
     }
 }
 
-fn render(w: usize, h: usize, bytes: usize, lines: &[String]) -> Vec<u8> {
-    let scale = 2;
-    let mut buf = vec![0u8; w * h * bytes];
-    let max_cols = w / (8 * scale) - 2;
-    let max_rows = h / (8 * scale + 4) - 2;
-
-    let mut rows: Vec<String> = vec!["== SYNCER ==".into(), String::new()];
-    for l in lines {
-        let chars: Vec<char> = l.chars().collect();
-        for c in chars.chunks(max_cols.max(1)) {
-            rows.push(c.iter().collect());
-        }
+fn render_log(width: usize, height: usize, lines: &[String]) -> Canvas {
+    const SCALE: usize = 2;
+    const MARGIN: usize = 16;
+    const LINE: usize = GLYPH * SCALE + 4;
+    let columns = width.saturating_sub(2 * MARGIN) / (GLYPH * SCALE);
+    let visible = (height.saturating_sub(2 * MARGIN) / LINE).saturating_sub(2);
+    let mut canvas = Canvas::new(width, height, 0);
+    canvas.text(MARGIN, MARGIN, SCALE, 0xFFFFFF, "== SYNCER ==");
+    let rows: Vec<String> = lines.iter().flat_map(|line| wrap(line, columns)).collect();
+    let start = rows.len().saturating_sub(visible);
+    for (index, row) in rows[start..].iter().enumerate() {
+        canvas.text(MARGIN, MARGIN + (index + 2) * LINE, SCALE, 0xFFFFFF, row);
     }
-    let start = rows.len().saturating_sub(max_rows);
-    for (r, line) in rows[start..].iter().enumerate() {
-        for (ci, ch) in line.chars().enumerate() {
-            let Some(glyph) = font8x8::legacy::BASIC_LEGACY.get(ch as usize) else {
-                continue;
-            };
-            for (gy, bits) in glyph.iter().enumerate() {
-                for gx in 0..8 {
-                    if bits >> gx & 1 == 0 {
-                        continue;
-                    }
-                    for dy in 0..scale {
-                        for dx in 0..scale {
-                            let x = 16 + (ci * 8 + gx) * scale + dx;
-                            let y = 16 + r * (8 * scale + 4) + gy * scale + dy;
-                            if x < w && y < h {
-                                let o = ((h - 1 - y) * w + (w - 1 - x)) * bytes;
-                                buf[o..o + bytes].fill(0xFF);
-                            }
-                        }
-                    }
-                }
+    canvas
+}
+
+impl picker::Display for Ui {
+    fn show(&mut self, view: &picker::View) -> io::Result<Button> {
+        let canvas = picker::draw(view, self.screen.width, self.screen.height);
+        self.screen.show(&canvas);
+        let input = self
+            .input
+            .as_mut()
+            .ok_or_else(|| io::Error::other("The buttons are not available"))?;
+        loop {
+            if let Some(button) = input.next(Duration::from_secs(60))? {
+                return Ok(button);
             }
         }
     }
-    buf
 }
 
-#[cfg(test)]
-mod tests {
-    use super::render;
-
-    #[test]
-    fn rotates_status_text_for_the_handheld_framebuffer() {
-        let (w, h) = (640, 480);
-        for bytes in [2, 4] {
-            let buf = render(w, h, bytes, &["A".into()]);
-            let pixel = |x, y| &buf[(y * w + x) * bytes..(y * w + x + 1) * bytes];
-            assert!(pixel(w - 1 - 20, h - 1 - 56).iter().all(|&b| b == 0xff));
-            assert!(pixel(20, 56).iter().all(|&b| b == 0));
-        }
-    }
+/// Wait for the laptop to start a sync. Returns `None` if the user presses B.
+fn wait_for_plan(input: Option<&mut Input>, stream: &mut TcpStream) -> io::Result<Option<GamePlan>> {
+    let Some(input) = input else {
+        return connection::wait_for_plan(stream).map(Some);
+    };
+    input.clear();
+    let connection = stream.try_clone()?;
+    let finished = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let watcher = scope.spawn(|| {
+            while !finished.load(Ordering::SeqCst) {
+                match input.next(Duration::from_millis(100)) {
+                    Ok(Some(Button::B)) => {
+                        // Closing the connection ends the wait.
+                        if let Err(e) = session::close(&connection) {
+                            eprintln!("Could not close the connection: {e}");
+                        }
+                        return true;
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        eprintln!("{e}");
+                        return false;
+                    }
+                }
+            }
+            false
+        });
+        let plan = connection::wait_for_plan(stream);
+        finished.store(true, Ordering::SeqCst);
+        let cancelled = watcher
+            .join()
+            .map_err(|_| io::Error::other("Could not watch the buttons"))?;
+        if cancelled { Ok(None) } else { plan.map(Some) }
+    })
 }
 
 fn sync(
@@ -170,24 +174,22 @@ fn sync(
     config: &mut ClientConfig,
 ) -> Result<Report, String> {
     ui.log("Connected. Start the sync on the laptop.");
-    let button = match CancelButton::watch(stream) {
-        Ok(button) => {
-            ui.log("Press B to cancel.");
-            Some(button)
-        }
-        Err(e) => {
-            eprintln!("Cancel button unavailable: {e}");
-            None
-        }
-    };
-    let plan = connection::wait_for_plan(stream);
-    if button.is_some_and(CancelButton::finish) {
-        return Err("Cancelled".into());
+    if ui.input.is_some() {
+        ui.log("Press B to cancel.");
     }
-    let plan = plan.map_err(|e| format!("Sync failed: {e}"))?;
+    let plan = wait_for_plan(ui.input.as_mut(), stream)
+        .map_err(|e| format!("Sync failed: {e}"))?
+        .ok_or("Cancelled")?;
     ui.log("Syncing...");
-    connection::run_plan(stream, &plan, config_path, config, onion_picker::choose)
-        .map_err(|e| format!("Sync failed: {e}"))
+    connection::run_plan(stream, &plan, config_path, config, |request| {
+        if let Some(input) = ui.input.as_mut() {
+            input.clear();
+        }
+        let choice = picker::choose(request, ui);
+        ui.draw_log();
+        choice
+    })
+    .map_err(|e| format!("Sync failed: {e}"))
 }
 
 fn main() {
@@ -225,16 +227,8 @@ fn main() {
         }
     };
     match result {
-        Ok(report) => {
-            for line in report.to_string().lines() {
-                ui.log(line);
-            }
-        }
-        Err(e) => {
-            for line in e.lines() {
-                ui.log(line);
-            }
-        }
+        Ok(report) => ui.log(&report.to_string()),
+        Err(e) => ui.log(&e),
     }
 
     ui.log("Stopping Tailscale...");

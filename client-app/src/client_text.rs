@@ -25,7 +25,7 @@ fn confirm(prompt: &str) -> io::Result<bool> {
 }
 
 fn choose_mapping(item: &PathRequest) -> io::Result<Option<PathBuf>> {
-    if item.first {
+    if item.position.0 == 1 {
         println!("\nUnknown file ID: {}", item.file_id);
         if !confirm("Add this ID? [y/N] ")? {
             return Ok(None);
