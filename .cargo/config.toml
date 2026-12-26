@@ -1,6 +1,6 @@
 [target.armv7-unknown-linux-gnueabihf]
 linker = "arm-linux-gnueabihf-gcc"
 
-# Used by build-miyoo.cmd. The linker comes with Rust, and the result is self-contained.
+# Used by build-miyoo.sh. The linker comes with Rust, and the result is self-contained.
 [target.armv7-unknown-linux-musleabihf]
 linker = "rust-lld"

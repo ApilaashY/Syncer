@@ -217,13 +217,12 @@ server.
 
 ### Build for the handheld
 
-On Windows, run [`build-miyoo.cmd`](build-miyoo.cmd). It installs the Rust target
-if needed and builds the client. On other systems, run the same commands from the
-repository root:
+Run [`build-miyoo.sh`](build-miyoo.sh) on macOS or Linux, or in Git Bash on
+Windows. It needs only Rust installed with [rustup](https://rustup.rs), and adds
+the Rust target if it is missing:
 
 ```sh
-rustup target add armv7-unknown-linux-musleabihf
-cargo build --release --bin client --target armv7-unknown-linux-musleabihf
+./build-miyoo.sh
 ```
 
 The executable is written to
