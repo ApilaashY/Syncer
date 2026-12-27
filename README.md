@@ -200,8 +200,6 @@ If the right file is not listed, choose **Browse the SD card**:
 To store a file that does not exist yet, open a folder and choose **Save here
 as...**. Skipping a game asks again next time.
 
-The picker and handheld deployment have not yet been tested on a device.
-
 The handheld client runs `tailscale up` and `tailscale down`, which affects
 that device's Tailscale connection even if it was already in use. The desktop
 server never disconnects Tailscale. A forced exit or failed command can leave
